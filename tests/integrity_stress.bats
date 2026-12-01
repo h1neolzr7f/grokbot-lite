@@ -21,8 +21,9 @@ PY
   run "$GBL" --yes fix
   [ "$status" -eq 0 ]
 
+  local backup_dir="${GBL_BACKUP_DIR:-$HOME/.local/share/grok-bot-backup}"
   local backup
-  backup=$(find "$GBL_BACKUP_DIR" -maxdepth 1 -type f ! -name '*.sha256' | head -n 1)
+  backup=$(find "$backup_dir" -maxdepth 1 -type f ! -name '*.sha256' | head -n 1)
   [ -n "$backup" ]
   # Prove strictly 1 byte differs across the entire 16 MiB binary
   local diff_count
