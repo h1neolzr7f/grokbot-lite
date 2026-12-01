@@ -15,7 +15,7 @@
 # truncated download can never execute half a script.
 set -euo pipefail
 
-INSTALLER_VERSION="0.2.0"
+INSTALLER_VERSION="0.3.0"
 
 # ---------------------------------------------------------------- settings
 : "${GBL_REPO_RAW:=https://raw.githubusercontent.com/h1neolzr7f/grokbot-lite/main}"
@@ -39,7 +39,7 @@ INSTALLER_VERSION="0.2.0"
 : "${GBL_RUNUSER:=runuser}"
 : "${GBL_TTY:=/dev/tty}"
 
-YES=0 MODE=install DO_LOGIN=1 DRY_RUN=0
+YES=0 MODE=install DO_LOGIN=1 DO_TUNE=1 TUNE_PROFILE=auto DRY_RUN=0
 
 # ---------------------------------------------------------------- UI
 setup_colors() {
@@ -329,6 +329,13 @@ install_supervisor() {
   as_user "$home/.local/bin/grok-bot-headless" check --local >>"$GBL_LOG" 2>&1 ||
     fail "兼容性自检（check --local）没通过" "确认 RunAsNode 已打开：grokbot-lite read-fuse；看日志：tail -n 30 $GBL_LOG"
   ok "check --local 通过"
+  if [[ $DO_TUNE -eq 1 ]]; then
+    if as_user "$GBL_CLI_PATH" tune --profile "$TUNE_PROFILE" >>"$GBL_LOG" 2>&1; then
+      ok "已写入低内存与稳定性护栏（profile=$TUNE_PROFILE：V8 堆上限 + IPv4 优先 + systemd MemoryMax）"
+    else
+      warn "低内存护栏写入失败（不影响使用，可稍后运行 grokbot-lite tune --restart）"
+    fi
+  fi
   as_user systemctl --user daemon-reload
   as_user systemctl --user enable grok-bot-headless.service >>"$GBL_LOG" 2>&1
   as_user "$GBL_CLI_PATH" install-timer >>"$GBL_LOG" 2>&1 || warn "体检定时器安装失败（不影响使用）"
@@ -419,6 +426,7 @@ summary() {
   cat >&2 <<EOF
   常用命令（root 下运行）：
     grokbot-lite doctor                 体检
+    grokbot-lite tune --restart         调整内存护栏（--profile 1gb|2gb|4gb）
     grokbot-lite fix --restart          apt 升级 grok-bot 后修复
     curl -fsSL $GBL_REPO_RAW/install.sh | sudo bash -s -- --switch-account   换账号
   在 Grok Bot 里看不到这台机器？多半是登录错了账号 —— 用上面的 --switch-account。
@@ -503,6 +511,8 @@ grokbot-lite installer $INSTALLER_VERSION
   --switch-account    退出当前账号并重新登录（登录错账号时用）
   --uninstall         卸载并恢复官方原版二进制
   --no-login          只安装，不登录
+  --tune-profile P    内存护栏档位：auto（默认）/ 1gb / 2gb / 4gb
+  --no-tune           跳过 V8 堆上限与 systemd MemoryMax 调优
   --user NAME         服务用户名（默认 grokbot）
   --dry-run           只打印将要执行的操作
   --log FILE          日志文件（默认 $GBL_LOG）
@@ -516,6 +526,8 @@ parse_args() {
       --switch-account) MODE=switch ;;
       --uninstall) MODE=uninstall ;;
       --no-login) DO_LOGIN=0 ;;
+      --no-tune) DO_TUNE=0 ;;
+      --tune-profile) TUNE_PROFILE=${2:?--tune-profile 需要 auto|1gb|2gb|4gb}; shift ;;
       --dry-run) DRY_RUN=1 ;;
       --user) GBL_SERVICE_USER=${2:?--user 需要用户名}; shift ;;
       --log) GBL_LOG=${2:?--log 需要文件路径}; shift ;;

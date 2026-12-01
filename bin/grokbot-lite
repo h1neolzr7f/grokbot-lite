@@ -10,15 +10,16 @@
 # SPDX-License-Identifier: MIT
 set -euo pipefail
 
-readonly GBL_TOOL_VERSION="0.2.0"
+readonly GBL_TOOL_VERSION="0.3.0"
 readonly SENTINEL="dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX"   # Electron fuse wire sentinel
 readonly FUSE_NAMES=(RunAsNode EnableCookieEncryption EnableNodeOptionsEnvironmentVariable
   EnableNodeCliInspectArguments EnableEmbeddedAsarIntegrityValidation OnlyLoadAppFromAsar
   LoadBrowserProcessSpecificV8Snapshot GrantFileProtocolExtraPrivileges WasmTrapHandlers)
 # Official package versions known to work (see compat/versions.yaml).
-readonly TESTED_VERSIONS="0.30.0 0.71.2"
+readonly TESTED_VERSIONS="0.30.0 0.71.2 1.1.0"
 readonly TIMER_UNIT="grokbot-lite-doctor.timer"
 readonly DOCTOR_UNIT="grokbot-lite-doctor.service"
+readonly TUNE_DROPIN_NAME="99-grokbot-lite-tune.conf"
 
 # --------------------------------------------------------------------------
 # Configuration (all overridable through the environment)
@@ -155,10 +156,47 @@ resolve_binary() {
 package_version() {
   local v=""
   if [[ -n ${GBL_PACKAGE_VERSION:-} ]]; then printf '%s\n' "$GBL_PACKAGE_VERSION"; return 0; fi
-  if have dpkg-query; then v=$(dpkg-query -W -f='${Version}' "$GBL_PACKAGE" 2>/dev/null) || v=""; fi
+  v=$(env_file_get SAND_CLIENT_APP_VERSION "$GBL_SUPERVISOR_CONFIG/environment" 2>/dev/null) || v=""
+  if [[ -z $v ]] && have dpkg-query; then v=$(dpkg-query -W -f='${Version}' "$GBL_PACKAGE" 2>/dev/null) || v=""; fi
   if [[ -z $v ]] && have rpm; then v=$(rpm -q --qf '%{VERSION}' "$GBL_PACKAGE" 2>/dev/null) || v=""; fi
   [[ -n $v ]] || v="unknown"
   printf '%s\n' "$v"
+}
+
+is_node_wrapper() { # FILE -> 0 if FILE is a shell wrapper delegating daemon scripts to Node
+  local file=$1 first="" dscript=""
+  [[ -r $file && -f $file ]] || return 1
+  IFS= read -r first <"$file" 2>/dev/null || return 1
+  [[ $first == '#!'* ]] || return 1
+  dscript=$(env_file_get GROK_BOT_DAEMON_SCRIPT "$GBL_SUPERVISOR_CONFIG/environment" 2>/dev/null) || dscript=""
+  [[ -n $dscript ]]
+}
+
+mem_total_mb() {
+  if [[ ${GBL_MEM_TOTAL_MB:-} =~ ^[0-9]+$ ]]; then printf '%s\n' "$GBL_MEM_TOTAL_MB"; return 0; fi
+  awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || printf '2048\n'
+}
+
+tune_dropin_path() {
+  printf '%s/%s.d/%s\n' "$GBL_SYSTEMD_USER_DIR" "$GBL_SUPERVISOR_UNIT" "$TUNE_DROPIN_NAME"
+}
+
+unit_tune_dropin() { # MEM_HIGH_MB MEM_MAX_MB
+  cat <<EOF
+# Managed by grokbot-lite tune (v$GBL_TOOL_VERSION)
+[Unit]
+StartLimitIntervalSec=0
+
+[Service]
+Restart=always
+RestartSec=5s
+Nice=5
+MemoryHigh=${1}M
+MemoryMax=${2}M
+OOMScoreAdjust=200
+LogRateLimitIntervalSec=60s
+LogRateLimitBurst=30
+EOF
 }
 
 is_tested_version() { local t; for t in $TESTED_VERSIONS; do [[ $t == "$1" ]] && return 0; done; return 1; }
@@ -412,8 +450,13 @@ collect() {
   S_VERSION=$(package_version)
   S_TESTED=0; is_tested_version "$S_VERSION" && S_TESTED=1
   local rc=0
-  fuse_read "$GBL_BINARY" || rc=$?
-  if [[ $rc -eq 0 ]]; then S_FUSE=$(fuse_state_name "${FUSE_WIRE[0]}"); else S_FUSE="error:$(fuse_error_text "$rc")"; fi
+  if is_node_wrapper "$GBL_BINARY"; then
+    S_FUSE="wrapper-node"
+    FUSE_WIRE_VERSION="" FUSE_WIRE_LENGTH="" FUSE_OFFSET=""
+  else
+    fuse_read "$GBL_BINARY" || rc=$?
+    if [[ $rc -eq 0 ]]; then S_FUSE=$(fuse_state_name "${FUSE_WIRE[0]}"); else S_FUSE="error:$(fuse_error_text "$rc")"; fi
+  fi
   S_WIRE_VERSION=$FUSE_WIRE_VERSION S_WIRE_LENGTH=$FUSE_WIRE_LENGTH S_FUSE_OFFSET=$FUSE_OFFSET
   S_SHA=""; [[ $S_BIN_EXISTS -eq 1 && ${GBL_SKIP_SHA:-0} != 1 ]] && S_SHA=$(sha256_of "$GBL_BINARY")
   S_BACKUP=$(find_pristine_backup "$S_VERSION" 2>/dev/null) || S_BACKUP=""
@@ -451,9 +494,25 @@ collect() {
   S_DAEMON_PID=$(json_field_num "$GBL_SUPERVISOR_DATA/local-exec-daemon.json" pid 2>/dev/null) || S_DAEMON_PID=""
   if ! pid_alive "${S_DAEMON_PID:-x}"; then
     S_DAEMON_PID=""
-    if have pgrep; then S_DAEMON_PID=$(pgrep -n -f 'local-exec-daemon/main\.cjs' 2>/dev/null) || S_DAEMON_PID=""; fi
+    if [[ $S_SUP_ACTIVE == active || -f $GBL_SUPERVISOR_DATA/local-exec-daemon.json ]] && have pgrep; then
+      S_DAEMON_PID=$(pgrep -u "$(id -u)" -n -f '(local-exec-daemon|grok-bot-app/[^/]+/daemon)/main\.cjs' 2>/dev/null) || S_DAEMON_PID=""
+    fi
   fi
   S_DAEMON_RSS=""; [[ -n $S_DAEMON_PID ]] && { S_DAEMON_RSS=$(rss_kib "$S_DAEMON_PID") || S_DAEMON_RSS=""; }
+  S_TOTAL_RSS=""
+  if [[ $S_SUP_RSS =~ ^[0-9]+$ || $S_DAEMON_RSS =~ ^[0-9]+$ ]]; then
+    S_TOTAL_RSS=$((${S_SUP_RSS:-0} + ${S_DAEMON_RSS:-0}))
+  fi
+
+  # Low-memory / stability tuning state
+  S_TUNE_DROPIN=$(tune_dropin_path)
+  S_TUNE_APPLIED=0 S_TUNE_HIGH="" S_TUNE_MAX="" S_NODE_OPTIONS=""
+  S_NODE_OPTIONS=$(env_file_get NODE_OPTIONS "$GBL_SUPERVISOR_CONFIG/environment" 2>/dev/null) || S_NODE_OPTIONS=""
+  if [[ -r $S_TUNE_DROPIN ]]; then
+    S_TUNE_APPLIED=1
+    S_TUNE_HIGH=$(sed -n 's/^MemoryHigh=//p' "$S_TUNE_DROPIN" | head -n1) || S_TUNE_HIGH=""
+    S_TUNE_MAX=$(sed -n 's/^MemoryMax=//p' "$S_TUNE_DROPIN" | head -n1) || S_TUNE_MAX=""
+  fi
 
   # login state: presence only - credential files are never read
   S_CREDS=0; [[ -f $GBL_SUPERVISOR_CONFIG/credentials.json ]] && S_CREDS=1
@@ -503,8 +562,11 @@ status_json() {
     "$(json_bool "$S_CREDS")" "$(json_bool "$S_MACHINE")" "$(json_num_or_null "$S_HEARTBEAT_AGE")"
   printf '"policy":{"value":%s,"source":%s},' "$(json_str "$S_POLICY")" "$(json_str "$S_POLICY_SOURCE")"
   printf '"passwordlessSudo":%s,"linger":%s,' "$(json_str "$S_SUDO_NOPASSWD")" "$(json_str "$S_LINGER")"
-  printf '"timer":{"installed":%s,"active":%s},"aptHook":{"installed":%s}' \
+  printf '"timer":{"installed":%s,"active":%s},"aptHook":{"installed":%s},' \
     "$(json_bool "$S_TIMER_INSTALLED")" "$(json_str "$S_TIMER_ACTIVE")" "$(json_bool "$S_APT_HOOK")"
+  printf '"tuning":{"applied":%s,"dropIn":%s,"nodeOptions":%s,"memoryHigh":%s,"memoryMax":%s,"totalRssKiB":%s}' \
+    "$(json_bool "$S_TUNE_APPLIED")" "$(json_str "$S_TUNE_DROPIN")" "$(json_str "$S_NODE_OPTIONS")" \
+    "$(json_str "$S_TUNE_HIGH")" "$(json_str "$S_TUNE_MAX")" "$(json_num_or_null "$S_TOTAL_RSS")"
   if [[ -n $CHECKS_JSON ]]; then printf ',"summary":{"warnings":%d,"failures":%d},"checks":[%s]' "$N_WARN" "$N_FAIL" "$CHECKS_JSON"; fi
   printf '}\n'
 }
@@ -533,13 +595,16 @@ cmd_doctor() {
 
   case $S_FUSE in
     enabled) check_result ok fuse "RunAsNode enabled (wire v$S_WIRE_VERSION, $S_WIRE_LENGTH fuses)" ;;
+    wrapper-node) check_result ok fuse "node-wrapper mode (RunAsNode fuse not required)" ;;
     disabled | inherit)
       check_result fail fuse "RunAsNode is $S_FUSE - probably reset by a package upgrade. Fix: grokbot-lite fix" ;;
     removed) check_result fail fuse "RunAsNode fuse REMOVED in this Electron build - this method cannot work" ;;
     *) check_result fail fuse "${S_FUSE#error:}" ;;
   esac
 
-  if [[ -n $S_BACKUP ]]; then
+  if [[ $S_FUSE == wrapper-node ]]; then
+    check_result ok backup "node-wrapper mode (official binary untouched)"
+  elif [[ -n $S_BACKUP ]]; then
     case $S_BACKUP_REL in
       runasnode-only) check_result ok backup "pristine backup for $S_VERSION; live binary = backup + RunAsNode byte only" ;;
       identical) check_result ok backup "pristine backup for $S_VERSION (identical to live binary)" ;;
@@ -605,6 +670,16 @@ cmd_doctor() {
   if [[ $S_TIMER_INSTALLED -eq 1 ]]; then check_result ok timer "$TIMER_UNIT $S_TIMER_ACTIVE"
   else check_result warn timer "$TIMER_UNIT not installed (grokbot-lite install-timer)"; fi
 
+  if [[ $S_TUNE_APPLIED -eq 1 ]]; then
+    check_result ok tuning "memory guard active (high=${S_TUNE_HIGH:-?}, max=${S_TUNE_MAX:-?}${S_NODE_OPTIONS:+, NODE_OPTIONS set})"
+  else
+    check_result info tuning "not tuned (run: grokbot-lite tune --restart to cap V8 heap & prevent long-run bloat)"
+  fi
+
+  if [[ $S_TOTAL_RSS =~ ^[0-9]+$ && $S_TOTAL_RSS -ge ${GBL_WARN_RSS_KIB:-389120} ]]; then
+    check_result warn memory "combined RSS $(mib "$S_TOTAL_RSS") is high (run: grokbot-lite tune --restart)"
+  fi
+
   [[ $notify -eq 1 ]] && doctor_notify
   if [[ $JSON -eq 1 ]]; then status_json
   elif [[ $QUIET -eq 0 ]]; then say "-- $N_FAIL failure(s), $N_WARN warning(s)"; fi
@@ -646,6 +721,14 @@ cmd_status() {
   say "  backup     ${S_BACKUP:-none for $S_VERSION}"
   say "  supervisor $S_SUP_ACTIVE / $S_SUP_ENABLED, RSS $(mib "$S_SUP_RSS")"
   say "  daemon     ${S_DAEMON_PID:-not running}${S_DAEMON_PID:+, RSS $(mib "$S_DAEMON_RSS")}"
+  [[ -n $S_TOTAL_RSS ]] && say "  total RSS  $(mib "$S_TOTAL_RSS")"
+  if [[ $S_TUNE_APPLIED -eq 1 ]]; then
+    local opt_note=""
+    [[ -n $S_NODE_OPTIONS ]] && opt_note=", NODE_OPTIONS=$S_NODE_OPTIONS"
+    say "  tuning     active (high=${S_TUNE_HIGH:-?}, max=${S_TUNE_MAX:-?}${opt_note})"
+  else
+    say "  tuning     not configured (run: grokbot-lite tune --restart)"
+  fi
   say "  policy     $S_POLICY   linger $S_LINGER   passwordless-sudo $S_SUDO_NOPASSWD"
 }
 
@@ -730,6 +813,113 @@ cmd_switch_account() { # logout + login + policy ask + start (fixes "logged into
   say "${C_GRN}account switched.${C_OFF} Check with: grokbot-lite doctor"
 }
 
+env_file_set() { # FILE KEY VALUE (writes atomically, chmod 600, preserves other lines)
+  local file=$1 key=$2 val=$3 dir tmp
+  dir=$(dirname -- "$file")
+  mkdir -p -- "$dir"
+  [[ -f $file && ! -f "$file.pre-grokbot-lite" ]] && cp -a -- "$file" "$file.pre-grokbot-lite"
+  tmp=$(mktemp "$dir/.env.tmp.XXXXXX")
+  if [[ -f $file ]]; then
+    grep -v "^${key}=" "$file" >"$tmp" || true
+  fi
+  printf '%s="%s"\n' "$key" "$val" >>"$tmp"
+  chmod 600 -- "$tmp"
+  mv -f -- "$tmp" "$file"
+}
+
+env_file_unset() { # FILE KEY
+  local file=$1 key=$2 dir tmp
+  [[ -f $file ]] || return 0
+  grep -q "^${key}=" "$file" || return 0
+  dir=$(dirname -- "$file")
+  tmp=$(mktemp "$dir/.env.tmp.XXXXXX")
+  grep -v "^${key}=" "$file" >"$tmp" || true
+  chmod 600 -- "$tmp"
+  mv -f -- "$tmp" "$file"
+}
+
+cmd_tune() {
+  local profile="auto" heap_mb="" mem_high="" mem_max="" ipv4=1 reset=0 restart=0
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --profile) profile=${2:?--profile needs auto|1gb|2gb|4gb}; shift ;;
+      --profile=*) profile=${1#--profile=} ;;
+      --heap-mb) heap_mb=${2:?--heap-mb needs MiB}; shift ;;
+      --mem-high) mem_high=${2:?--mem-high needs MiB}; shift ;;
+      --mem-max) mem_max=${2:?--mem-max needs MiB}; shift ;;
+      --no-ipv4) ipv4=0 ;;
+      --reset) reset=1 ;;
+      --restart) restart=1 ;;
+      *) die "tune: unknown option $1" ;;
+    esac
+    shift
+  done
+  require_not_root
+
+  local dropin envf
+  dropin=$(tune_dropin_path)
+  envf="$GBL_SUPERVISOR_CONFIG/environment"
+
+  if [[ $reset -eq 1 ]]; then
+    if [[ -f $dropin ]]; then
+      run rm -f -- "$dropin"
+      run rmdir -- "$(dirname -- "$dropin")" 2>/dev/null || true
+    fi
+    if [[ $DRY_RUN -eq 1 ]]; then
+      say "[dry-run] unset NODE_OPTIONS in $envf"
+    else
+      env_file_unset "$envf" NODE_OPTIONS
+    fi
+    run systemctl_user daemon-reload || true
+    [[ $restart -eq 1 ]] && restart_supervisor
+    say "${C_GRN}tuning removed${C_OFF} ($dropin)"
+    return 0
+  fi
+
+  if [[ $profile == auto ]]; then
+    local total_mb
+    total_mb=$(mem_total_mb)
+    if ((total_mb < 1400)); then profile=1gb
+    elif ((total_mb < 6000)); then profile=2gb
+    else profile=4gb; fi
+  fi
+
+  local def_heap def_high def_max
+  case $profile in
+    1gb) def_heap=256 def_high=320 def_max=512 ;;
+    2gb) def_heap=384 def_high=450 def_max=768 ;;
+    4gb) def_heap=768 def_high=900 def_max=1536 ;;
+    *) die "tune: unknown profile '$profile' (expected: auto, 1gb, 2gb, 4gb)" ;;
+  esac
+
+  heap_mb=${heap_mb:-$def_heap}
+  mem_high=${mem_high:-$def_high}
+  mem_max=${mem_max:-$def_max}
+
+  [[ $heap_mb =~ ^[0-9]+$ && $heap_mb -ge 128 ]] || die "tune: --heap-mb must be an integer >= 128"
+  [[ $mem_high =~ ^[0-9]+$ && $mem_high -ge 128 ]] || die "tune: --mem-high must be an integer >= 128"
+  [[ $mem_max =~ ^[0-9]+$ && $mem_max -ge $mem_high ]] || die "tune: --mem-max must be >= --mem-high ($mem_high)"
+
+  local node_opts="--max-old-space-size=${heap_mb}"
+  [[ $ipv4 -eq 1 ]] && node_opts+=" --dns-result-order=ipv4first"
+
+  if [[ $DRY_RUN -eq 1 ]]; then
+    say "[dry-run] profile=$profile -> set NODE_OPTIONS=\"$node_opts\" in $envf"
+    say "[dry-run] write $dropin (MemoryHigh=${mem_high}M, MemoryMax=${mem_max}M)"
+  else
+    env_file_set "$envf" NODE_OPTIONS "$node_opts"
+    mkdir -p -- "$(dirname -- "$dropin")"
+    unit_tune_dropin "$mem_high" "$mem_max" >"$dropin"
+  fi
+  run systemctl_user daemon-reload || true
+  if [[ $restart -eq 1 ]]; then
+    restart_supervisor
+  else
+    info "restart the supervisor to apply: systemctl --user restart $GBL_SUPERVISOR_UNIT (or pass --restart)"
+  fi
+  say "${C_GRN}tuned ($profile)${C_OFF}: NODE_OPTIONS='$node_opts', MemoryHigh=${mem_high}M, MemoryMax=${mem_max}M"
+}
+
 cmd_install_timer() {
   install_self
   run mkdir -p -- "$GBL_SYSTEMD_USER_DIR"
@@ -768,11 +958,12 @@ cmd_apt_check() { # runs as root from DPkg::Post-Invoke - strictly read-only, al
 }
 
 cmd_install() {
-  local supervisor_src="" do_linger=1 do_timer=1 do_policy=1 apt_hook=0 restart=0
+  local supervisor_src="" do_linger=1 do_timer=1 do_policy=1 do_tune=1 tune_profile="auto" apt_hook=0 restart=0
   while [[ $# -gt 0 ]]; do
     case $1 in
       --supervisor-src) supervisor_src=${2:?--supervisor-src needs a directory}; shift ;;
       --no-linger) do_linger=0 ;; --no-timer) do_timer=0 ;; --no-policy) do_policy=0 ;;
+      --no-tune) do_tune=0 ;; --tune-profile) tune_profile=${2:?--tune-profile needs auto|1gb|2gb|4gb}; shift ;;
       --apt-hook) apt_hook=1 ;; --restart) restart=1 ;;
       *) die "install: unknown option $1" ;;
     esac
@@ -833,7 +1024,8 @@ cmd_install() {
     fi
   fi
 
-  info "7/7 doctor timer"
+  info "7/7 doctor timer & low-memory tuning"
+  [[ $do_tune -eq 1 ]] && cmd_tune --profile "$tune_profile"
   [[ $do_timer -eq 1 ]] && cmd_install_timer
   [[ $apt_hook -eq 1 ]] && cmd_install_apt_hook
   if [[ $restart -eq 1 ]]; then run systemctl_user restart "$GBL_SUPERVISOR_UNIT"
@@ -855,6 +1047,14 @@ cmd_uninstall() {
   if [[ -f $GBL_SYSTEMD_USER_DIR/$TIMER_UNIT ]]; then
     run systemctl_user disable --now "$TIMER_UNIT" || true
     run rm -f -- "$GBL_SYSTEMD_USER_DIR/$TIMER_UNIT" "$GBL_SYSTEMD_USER_DIR/$DOCTOR_UNIT"
+    run systemctl_user daemon-reload || true
+  fi
+  local dropin
+  dropin=$(tune_dropin_path)
+  if [[ -f $dropin ]]; then
+    run rm -f -- "$dropin"
+    run rmdir -- "$(dirname -- "$dropin")" 2>/dev/null || true
+    [[ $DRY_RUN -eq 1 ]] || env_file_unset "$GBL_SUPERVISOR_CONFIG/environment" NODE_OPTIONS
     run systemctl_user daemon-reload || true
   fi
   if [[ -f $GBL_APT_HOOK ]] && confirm "Remove apt hook $GBL_APT_HOOK (sudo)?"; then
@@ -881,9 +1081,11 @@ usage: grokbot-lite [--yes] [--dry-run] [--binary PATH] [--user NAME] <command> 
   executed as the service user (GBL_SERVICE_USER in /etc/grokbot-lite.conf).
 
 commands:
-  install [--supervisor-src DIR] [--apt-hook] [--restart] [--no-linger|--no-timer|--no-policy]
+  install [--supervisor-src DIR] [--apt-hook] [--restart] [--no-linger|--no-timer|--no-policy|--no-tune]
                        check deps, back up, flip RunAsNode, enable supervisor + linger,
-                       set policy ask, install doctor timer
+                       set policy ask, tune memory guard, install doctor timer
+  tune [--profile auto|1gb|2gb|4gb] [--heap-mb N] [--mem-high N] [--mem-max N] [--no-ipv4] [--reset] [--restart]
+                       cap Node V8 heap + IPv4-first DNS + systemd MemoryHigh/Max & log rate-limit
   doctor [--json] [--quiet] [--notify]
                        health check (exit 0 ok, 1 warnings, 2 failure); read-only
                        unless --notify (writes $GBL_STATE_DIR)
@@ -926,7 +1128,7 @@ main() {
   # As root on a server, per-user commands run as the service user (see install.sh).
   if [[ $EUID -eq 0 && -n $GBL_SERVICE_USER && ${GBL_NO_REEXEC:-0} != 1 ]]; then
     case $cmd in
-      doctor | status | switch-account | install-timer)
+      doctor | status | switch-account | install-timer | tune)
         local self flags=()
         self=$(readlink -f -- "${BASH_SOURCE[0]}")
         [[ $YES -eq 1 ]] && flags+=(--yes)
@@ -939,6 +1141,7 @@ main() {
   fi
   case $cmd in
     install) cmd_install "$@" ;;
+    tune) cmd_tune "$@" ;;
     doctor) cmd_doctor "$@" ;;
     status) cmd_status "$@" ;;
     fix) cmd_fix "$@" ;;

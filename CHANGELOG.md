@@ -2,6 +2,24 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 [SemVer](https://semver.org/)。
 
+## [0.3.0] - 2026-12-01
+
+### Added
+- **新命令 `grokbot-lite tune`（低内存与抗长跑稳定性护栏）**：
+  - 自动按整机内存分档（`--profile auto|1gb|2gb|4gb`，支持 `--heap-mb` / `--mem-high` / `--mem-max` / `--no-ipv4` / `--reset` / `--restart`）；
+  - 原子写入 `NODE_OPTIONS="--max-old-space-size=<N> --dns-result-order=ipv4first"` 至 `$GBL_SUPERVISOR_CONFIG/environment`（保留其余配置、`0600` 权限、首次自动留 `.pre-grokbot-lite` 备份）；
+  - 写入 systemd 用户级 drop-in `99-grokbot-lite-tune.conf`（`MemoryHigh` / `MemoryMax` / `OOMScoreAdjust=200` / `Nice=5` / `StartLimitIntervalSec=0` / `Restart=always` / 日志速率限制）；
+  - 已无缝集成进 `install.sh`（支持 `--tune-profile` / `--no-tune`）、`grokbot-lite install` 与 `grokbot-lite uninstall`（卸载自动清理）。
+- **Grok Bot `1.1.0`（Electron 43.8.9）官方兼容**：
+  - `TESTED_VERSIONS` 与 `compat/versions.yaml` 纳入 `1.1.0`；
+  - 支持读取 `SAND_CLIENT_APP_VERSION` 作为版本号回退（兼容 AppImage / 解包版）；
+  - 识别无 root Node wrapper 启动模式（`wrapper-node`）与 `grok-bot-app/<ver>/daemon/main.cjs` 进程路径，不再在 `doctor` 误报缺失 fuse 哨兵。
+- **状态与体检增强**：`status --json` 新增 `tuning` 与 `totalRssKiB` 字段；`doctor` 展示护栏状态并在合计 RSS 偏高（默认 `≥ 380 MiB`）时提示 `grokbot-lite tune --restart`。
+- 新增 `tests/tune.bats` 自动化测试套件。
+
+### Verified
+- Ubuntu 24.04.5 amd64（松下 CF-SV7 小主机）实测 Grok Bot `1.1.0`：`grokbot-lite tune --profile 2gb --restart` 将 28 小时未调优长跑内存从 **`428.7 MiB`（峰值 `1.4 GiB`）** 压降至 **`118.4 MiB`（峰值 `118.9 MiB`）**，16+ 分钟心跳零 `ECONNRESET`，全功能无损。
+
 ## [0.2.0] - 2026-10-18
 
 ### Added

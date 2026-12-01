@@ -30,6 +30,20 @@
 | 合计 | **~200 MB** |
 | 完整客户端无界面启动 | **~740 MB**（所有 Electron 进程合计，且为未登录状态） |
 
+### C. 28 小时长跑峰值与 `v0.3.0 tune` 低内存护栏实测（2026-12-01）
+
+在 `v0.2.0` 的基础上，我们在小主机（8 核 / 7.6 GiB，Ubuntu 24.04.5，Grok Bot **1.1.0**）上做了连续 **28 小时长跑** 追踪，发现了一个单次冷启动抽样看不出的关键现象：
+
+- **未加 V8 堆上限时**：Node.js 默认堆顶高达数 GB、GC 偏懒，连续运行 28 小时后 cgroup 常驻内存涨至 **`428.7 MiB`**，**峰值冲到 `1.4 GiB`**（在 1–2 GB VPS 上足以触发 OOM！），同时走代理时每小时约 5 次 `ECONNRESET`。
+- **开启 `grokbot-lite tune --profile 2gb --restart` 后**（`NODE_OPTIONS="--max-old-space-size=384 --dns-result-order=ipv4first"` + `MemoryHigh=450M` / `MemoryMax=768M` / `OOMScoreAdjust=200` / `Nice=5` / 日志限流）：
+  - 启动落回 **`101.7 MiB`**，稳定运行 16+ 分钟后常驻仅 **`118.4 MiB`（峰值 `118.9 MiB`）**——比未调优长跑直降 **72%**，比 `v0.2.0` 初始 ~200 MB 再压低约 **40%**；
+  - 所有工具权限与功能 **100% 不阉割**，叠加 `--dns-result-order=ipv4first` 后 16+ 分钟心跳续期 `ECONNRESET` 归零（~1.0s 一次连上）。
+
+| 状态（同机实测 · Grok Bot 1.1.0） | 常驻内存（cgroup） | 实测峰值 | 备注 |
+| --- | --- | --- | --- |
+| 未调优连续运行 28h | **428.7 MiB** | **1.4 GiB** | Node 默认懒 GC，1–2 GB VPS 存在 OOM 风险 |
+| **`grokbot-lite tune --profile 2gb`** | **118.4 MiB** | **118.9 MiB** | V8 384M 堆顶 + IPv4 优先 + systemd 护栏，**直省 310 MiB** |
+
 ### 方法
 
 - RSS 来自 `ps -o rss` / `/proc/<pid>/status` 的 `VmRSS`；`grokbot-lite status --json` 中的 `daemon.rssKiB`、`supervisor.rssKiB`。

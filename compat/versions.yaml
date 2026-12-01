@@ -40,3 +40,24 @@ versions:
     measurements:
       vps_2gib: {daemon_rss_mb: 122, supervisor_rss_mb: 70, machine_used_before_mb: 480, machine_used_after_mb: 544}
       mini_pc:  {daemon_rss_mb: 120, supervisor_rss_mb: 78}
+
+  - version: "1.1.0"
+    arch: [amd64]
+    electron: "43.8.9"
+    fuse_wire: {version: 1, length: 9}
+    run_as_node_default: disabled
+    status: works-with-fix
+    fix_required: true
+    verified_by:
+      - "Ubuntu 24.04.5 LTS amd64 mini PC (8 GB), user-account mode with grokbot-lite tune (2gb profile), 2026-12-01"
+    notes: >
+      Same 9-fuse wire layout as 0.71.2 (48 49 48 48 49 49 48 49 49, RunAsNode=disabled).
+      Also tested running the extracted daemon/main.cjs via a Node wrapper script without root
+      chrome-sandbox. Without memory tuning, 28h continuous uptime grew to 428.7 MiB RSS
+      (1.4 GiB peak) due to lazy V8 GC. Applying `grokbot-lite tune --profile 2gb --restart`
+      (NODE_OPTIONS="--max-old-space-size=384 --dns-result-order=ipv4first" + MemoryHigh=450M /
+      MemoryMax=768M) brought steady-state combined cgroup memory down to 118.4 MiB (118.9 MiB
+      peak) with 0 ECONNRESET errors over 16+ min steady watch-stream checks.
+    measurements:
+      mini_pc_untuned_28h: {cgroup_mem_mb: 429, cgroup_peak_mb: 1434}
+      mini_pc_tuned_2gb:   {cgroup_mem_mb: 118, cgroup_peak_mb: 119}

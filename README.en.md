@@ -3,12 +3,12 @@
 [![CI](https://img.shields.io/badge/CI-shellcheck%20%2B%20bats-blue)](docs/ci.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Linux%20x86__64%20%7C%20systemd-blue)
-![RAM](https://img.shields.io/badge/RAM-~190%20MB%20on%20a%202%20GiB%20VPS-brightgreen)
+![RAM](https://img.shields.io/badge/RAM-~118%20MB%20tuned%20%7C%20~190%20MB%20stock-brightgreen)
 
-**Make Grok Bot run on Linux servers that have no graphical desktop — and keep it lightweight.**
+**Make Grok Bot run on Linux servers that have no graphical desktop — and stay lightweight over long-running uptime.**
 
 The official client is a desktop app. On a headless cloud VPS it either will not start, or a forced headless Electron session needs Xvfb and ~740 MB of RAM.
-**grokbot-lite** is a working no-GUI setup (dedicated user + systemd + a 1-byte RunAsNode fuse flip) so the remote-exec daemon runs in about **190 MB** total — no desktop, no Xvfb, not as root. A cheap 1–2 GB VPS becomes a 24/7 remote dev box.
+**grokbot-lite** is a working no-GUI setup (dedicated user + systemd + 1-byte RunAsNode fuse flip + **v0.3.0 `tune` V8 heap & systemd memory guard**) that holds steady-state RAM at about **118 MB** (preventing 24h+ untuned V8 bloat up to 429 MB / 1.4 GB peak) — no desktop, no Xvfb, not as root. A cheap 1–2 GB VPS becomes a 24/7 remote dev box.
 
 > ⚠️ **Unofficial.** Not affiliated with xAI or the Grok Bot team. It modifies one Electron fuse (RunAsNode) in the
 > official binary **at your own risk**; a backup is made first and `grokbot-lite restore` undoes it.
@@ -69,7 +69,7 @@ remote execution on a headless Linux cloud VPS (especially 1–2 GB).
 
 ## Day-to-day (as root)
 
-`grokbot-lite doctor` · `grokbot-lite status --json` · `grokbot-lite fix --restart` (after `apt upgrade`) ·
+`grokbot-lite doctor` · `grokbot-lite tune --restart` (`--profile auto|1gb|2gb|4gb` / `--reset`) · `grokbot-lite status --json` · `grokbot-lite fix --restart` (after `apt upgrade`) ·
 `grokbot-lite switch-account` · `grokbot-lite restore` · `grokbot-lite read-fuse`. As root, per-user commands are
 re-executed as the service user from `/etc/grokbot-lite.conf`. On a desktop/mini PC under your own account use
 `./bin/grokbot-lite install --supervisor-src <dir>`.

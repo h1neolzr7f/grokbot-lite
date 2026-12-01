@@ -3,12 +3,12 @@
 [![CI](https://img.shields.io/badge/CI-shellcheck%20%2B%20bats-blue)](docs/ci.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Linux%20x86__64%20%7C%20systemd-blue)
-![RAM](https://img.shields.io/badge/RAM-~190%20MB%20on%20a%202%20GiB%20VPS-brightgreen)
+![RAM](https://img.shields.io/badge/RAM-~118%20MB%20tuned%20%7C%20~190%20MB%20stock-brightgreen)
 
-**让 Grok Bot 能在没有图形界面的 Linux 服务器上跑起来——同时做到轻量化。**
+**让 Grok Bot 能在没有图形界面的 Linux 服务器上跑起来——同时做到真正抗长跑的轻量化。**
 
 官方客户端是桌面应用；无显示器的云服务器上完整客户端要么起不来，要么硬开无界面还要 Xvfb、吃掉约 740 MB。
-**grokbot-lite** 给出一套可工作的无桌面运行方式（专用用户 + systemd + 只改 1 字节的 RunAsNode），远程执行后台合计约 **190 MB**，不需要桌面、不需要 Xvfb、不用 root 跑。几十块钱一年的 1–2 GB VPS 就能当 24 小时远程开发机。
+**grokbot-lite** 给出一套可工作的无桌面运行方式（专用用户 + systemd + 只改 1 字节的 RunAsNode + **v0.3.0 低内存与 V8 堆护栏 `tune`**），远程执行后台稳态可压至约 **118 MB**（默认未调优 ~190 MB，防 24h+ 长跑膨胀至 428 MB / 峰值 1.4 GB），不需要桌面、不需要 Xvfb、不用 root 跑。几十块钱一年的 1–2 GB VPS 就能当 24 小时远程开发机。
 
 > ⚠️ **非官方项目**：与 xAI / Grok Bot 官方无关。它会修改官方二进制里的一个 Electron fuse（RunAsNode），**风险自负**；改之前会自动备份，可一键还原。
 
@@ -99,8 +99,9 @@ VPS 是按同样流程手工搭建的，一键脚本的每一步都有自动化�
 
 | 命令 | 作用 |
 | --- | --- |
-| `grokbot-lite doctor` | 体检：开关、备份、服务、后台内存、登录、策略、sudo、linger、定时器（0 正常 / 1 警告 / 2 失败） |
-| `grokbot-lite status --json` | 机器可读状态 |
+| `grokbot-lite doctor` | 体检：开关、备份、服务、后台与总内存、护栏状态、登录、策略、sudo、linger、定时器（0 正常 / 1 警告 / 2 失败） |
+| `grokbot-lite tune --restart` | **v0.3.0 新增**：一键写入 V8 堆上限 + IPv4 优先 + systemd `MemoryHigh/Max` 与日志限流（支持 `--profile auto\|1gb\|2gb\|4gb` / `--reset`） |
+| `grokbot-lite status --json` | 机器可读状态（含 `tuning` 与 `totalRssKiB`） |
 | `grokbot-lite fix --restart` | `apt upgrade` 把开关重置后，一条命令修复（先为新版本备份） |
 | `grokbot-lite switch-account` | 退出并重新登录（登录错账号时） |
 | `grokbot-lite restore` | 恢复官方原版二进制 |
@@ -124,12 +125,13 @@ VPS 是按同样流程手工搭建的，一键脚本的每一步都有自动化�
 | --- | --- |
 | 0.30.0 | 原版即可用（上游验证） |
 | 0.71.2 amd64（Electron 42.1.0） | fix 后可用：阿里云轻量 Ubuntu 24.04.2、小主机 Ubuntu 24.04.5 均实测 |
+| **1.1.0 amd64（Electron 43.8.9）** | **实测兼容**：同款 9-fuse 结构（`RunAsNode=disabled`）；配合 `v0.3.0 tune` 稳态仅 **`118.4 MiB`**（峰值 `118.9 MiB`），同时兼容无 root Node wrapper 启动模式 |
 | arm64 / 其他版本 | 未测试，欢迎用 `sh compat/detect.sh --yaml` 提交 |
 
 ## 开发
 
 ```bash
-make lint test        # shellcheck + 58 个 bats 测试（全 mock，不需要真实二进制、root 或网络）
+make lint test        # shellcheck + 65 个 bats 测试（全 mock，不需要真实二进制、root 或网络）
 make crosscheck       # 与 @electron/fuses 官方库交叉验证 fuse 解析
 make chart            # 重新生成内存图
 ```
