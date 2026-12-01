@@ -73,3 +73,14 @@ grokbot-lite status --json | python3 -c 'import json,sys; d=json.load(sys.stdin)
 free -m
 python3 scripts/gen-chart.py     # 修改脚本顶部的数字后重新生成 docs/memory.png
 ```
+
+## Fuse 补丁与原子替换微基准（`make bench` / `scripts/bench-fuse.sh`）
+
+在无 root 沙箱内构造合成 Electron 尺寸二进制，实测 `read-fuse` → `fix`（含原版备份 + SHA-256 校验 + 单字节翻转 + 原子 rename）→ `restore`（校验原哈希还原）耗时（Ubuntu 24.04 x86_64）：
+
+| 合成二进制尺寸 | `read-fuse` | `fix`（备份 + SHA-256 + 原子替换） | `restore`（校验还原） |
+| ---: | ---: | ---: | ---: |
+| 16 MiB | 109 ms | 633 ms | 260 ms |
+| 64 MiB | 289 ms | 1,840 ms | 859 ms |
+
+> `tests/integrity_stress.bats` 同时用 `cmp -l` 验证 16 MiB 完整二进制在 `fix` 后严格仅翻转 `RunAsNode` 1 个字节，`restore` 后 SHA-256 与原始二进制完全一致。

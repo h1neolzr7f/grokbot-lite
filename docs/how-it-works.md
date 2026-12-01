@@ -24,6 +24,18 @@ Electron 在二进制里留了一段“保险丝”区域（fuse wire），构�
 
 ## grokbot-lite 做了什么
 
+```mermaid
+flowchart LR
+    A["grok-bot 二进制"] --> B["grep -obaF 查找唯一 sentinel"]
+    B -->|0 个或多个| X["拒绝修改并退出"]
+    B -->|唯一命中| C["解析 Wire v1 + RunAsNode 状态"]
+    C -->|REMOVED / 版本不符| X
+    C -->|DISABLED / INHERIT| D["备份原文件 + SHA-256 落盘"]
+    D --> E["用户态副本单字节翻转为 '1' + 校验其余 fuse 不变"]
+    E --> F["install 同目录临时文件 + mv 原子替换"]
+    F --> G["ELECTRON_RUN_AS_NODE=1 无头守护运行 (~190MB)"]
+```
+
 1. 用 `grep -obaF` 找到**唯一**的 sentinel（找不到或多于一个都拒绝）。
 2. 读出 wire，确认版本为 1、RunAsNode 是 `'0'`（或继承）而不是 `'r'`。
 3. 备份原版并校验 sha256。
