@@ -44,16 +44,43 @@ flowchart LR
 6. 监督进程照旧用 `ELECTRON_RUN_AS_NODE=1` 拉起后台，现在它会以纯 Node 模式运行。
 
 之后：
-- `grokbot-lite-doctor.timer` 每 15 分钟以普通用户身份检查一次，fuse 被 `apt upgrade` 重置时记日志并通知。
+- `grokbot-lite-doctor.timer` 每 15 分钟以普通用户身份检查一次，fuse 被 `apt upgrade` 重置时记日志并通知；加 `--auto-heal` 还可在守护进程死掉或心跳超时（默认 `> 300s`）时自动重启自愈。
 - 可选 apt 钩子在每次 dpkg 运行后打印提醒。
 - `grokbot-lite fix --restart` 一条命令恢复（会先为新版本做新备份）。
+
+## 进阶架构：零 Electron 纯 Node 运行时（`v0.4.0 extract`）
+
+在实测剖析官方 `app.asar` 后发现，远程执行守护进程 `dist/local-exec-daemon/main.cjs` 并不依赖 Electron 的 Chromium 渲染进程或 GUI API，它真正需要的只是：
+1. `app.asar` 内的 `package.json` 与 `dist/local-exec-daemon/*`（约 `3.6 MB`）；
+2. `app.asar.unpacked/dist/deps/*` 下的运行时原生依赖（约 `2.7–4.1 MB`）；
+3. 系统已有的 `Node.js >= 20`。
+
+`grokbot-lite extract` 内置了一个**零外部依赖的 Node ASAR 二进制解析器**，可以直接从已安装目录、`app.asar`、`.deb` 或 `.AppImage` 中抽出上述文件（合计仅 **6.1–7.4 MB**），把 `deps/*` 软链到 `node_modules/`，再生成一个几十字节的 `grok-bot-wrapper`：
+
+```text
+[官方安装目录 / .deb / .AppImage (~350–550 MB)]
+          │  grokbot-lite extract --activate --restart
+          ▼
+~/.local/share/grokbot-lite/runtime/<ver>/  (仅 6.1–7.4 MB)
+ ├── daemon/main.cjs (+ worker)
+ ├── deps/ + node_modules/ -> ../deps/*
+ ├── package.json
+ └── grok-bot-wrapper  ──► 直接 exec node "$@"（仅放行 .cjs/.js/.mjs/-e）
+```
+
+与 1 字节 fuse 补丁路线相比，**零 Electron `extract` 模式**：
+- **彻底告别 Electron 二进制**（磁盘占用减少 **98%+**，不再需要 200 MB 原版备份）；
+- **零二进制补丁、零 root / sudo、免疫 `apt upgrade` 重置 fuse**；
+- `grokbot-lite doctor` 与 `grok-bot-headless check --local` 均原生支持。
 
 ## 文件位置
 
 | 路径 | 作用 |
 | --- | --- |
 | `~/.local/bin/grokbot-lite` | CLI（单文件 bash） |
-| `~/.local/share/grok-bot-backup/grok-bot.<版本>` (+`.sha256`) | 原版备份 |
+| `~/.local/share/grokbot-lite/runtime/<版本>/` | `extract` 生成的零 Electron 纯 Node 运行时（6–8 MB） |
+| `~/.local/share/grok-bot-backup/grok-bot.<版本>` (+`.sha256`) | 原版备份（fuse 模式） |
+| `~/.config/systemd/user/grok-bot-headless.service.d/99-grokbot-lite-tune.conf` | `tune` 生成的 systemd 内存/OOM/日志护栏 |
 | `~/.config/systemd/user/grokbot-lite-doctor.{service,timer}` | 定时体检 |
 | `~/.config/grokbot-lite/config` | 可选，例如 `GBL_NOTIFY_CMD=...` |
 | `~/.local/state/grokbot-lite/` | `doctor --notify` 的日志与上次状态 |

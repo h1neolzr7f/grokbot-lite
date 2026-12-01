@@ -15,7 +15,7 @@
 # truncated download can never execute half a script.
 set -euo pipefail
 
-INSTALLER_VERSION="0.3.0"
+INSTALLER_VERSION="0.4.0"
 
 # ---------------------------------------------------------------- settings
 : "${GBL_REPO_RAW:=https://raw.githubusercontent.com/h1neolzr7f/grokbot-lite/main}"
@@ -39,7 +39,7 @@ INSTALLER_VERSION="0.3.0"
 : "${GBL_RUNUSER:=runuser}"
 : "${GBL_TTY:=/dev/tty}"
 
-YES=0 MODE=install DO_LOGIN=1 DO_TUNE=1 TUNE_PROFILE=auto DRY_RUN=0
+YES=0 MODE=install DO_LOGIN=1 DO_TUNE=1 TUNE_PROFILE=auto GBL_PROXY="" DRY_RUN=0
 
 # ---------------------------------------------------------------- UI
 setup_colors() {
@@ -329,9 +329,16 @@ install_supervisor() {
   as_user "$home/.local/bin/grok-bot-headless" check --local >>"$GBL_LOG" 2>&1 ||
     fail "兼容性自检（check --local）没通过" "确认 RunAsNode 已打开：grokbot-lite read-fuse；看日志：tail -n 30 $GBL_LOG"
   ok "check --local 通过"
+  if [[ -n $GBL_PROXY ]]; then
+    if as_user "$GBL_CLI_PATH" proxy "$GBL_PROXY" >>"$GBL_LOG" 2>&1; then
+      ok "已配置出口代理（凭据已脱敏）"
+    else
+      warn "出口代理写入失败（可稍后手动运行 grokbot-lite proxy <URL> --restart）"
+    fi
+  fi
   if [[ $DO_TUNE -eq 1 ]]; then
     if as_user "$GBL_CLI_PATH" tune --profile "$TUNE_PROFILE" >>"$GBL_LOG" 2>&1; then
-      ok "已写入低内存与稳定性护栏（profile=$TUNE_PROFILE：V8 堆上限 + IPv4 优先 + systemd MemoryMax）"
+      ok "已写入低内存与稳定性护栏（profile=$TUNE_PROFILE：V8 堆/新生代上限 + IPv4 优先 + systemd MemoryMax）"
     else
       warn "低内存护栏写入失败（不影响使用，可稍后运行 grokbot-lite tune --restart）"
     fi
@@ -425,7 +432,11 @@ summary() {
   printf '%s╚══════════════════════════════════════════════════════════╝%s\n' "$G$W" "$N" >&2
   cat >&2 <<EOF
   常用命令（root 下运行）：
-    grokbot-lite doctor                 体检
+    grokbot-lite doctor                 体检（加 --auto-heal 可在卡死时自愈重启）
+    grokbot-lite status                 查看 RSS/PSS 内存与心跳
+    grokbot-lite logs -f                实时查看运行日志
+    grokbot-lite proxy <URL|off> --restart  配置/关闭 HTTP(S)/SOCKS5 代理
+    grokbot-lite extract --activate --restart  抽取零 Electron 纯 Node 运行时（~7 MB 磁盘）
     grokbot-lite tune --restart         调整内存护栏（--profile 1gb|2gb|4gb）
     grokbot-lite fix --restart          apt 升级 grok-bot 后修复
     curl -fsSL $GBL_REPO_RAW/install.sh | sudo bash -s -- --switch-account   换账号
@@ -513,6 +524,7 @@ grokbot-lite installer $INSTALLER_VERSION
   --no-login          只安装，不登录
   --tune-profile P    内存护栏档位：auto（默认）/ 1gb / 2gb / 4gb
   --no-tune           跳过 V8 堆上限与 systemd MemoryMax 调优
+  --proxy URL         为后端服务配置 HTTP(S)/SOCKS5 代理（如 http://127.0.0.1:7897）
   --user NAME         服务用户名（默认 grokbot）
   --dry-run           只打印将要执行的操作
   --log FILE          日志文件（默认 $GBL_LOG）
@@ -528,6 +540,7 @@ parse_args() {
       --no-login) DO_LOGIN=0 ;;
       --no-tune) DO_TUNE=0 ;;
       --tune-profile) TUNE_PROFILE=${2:?--tune-profile 需要 auto|1gb|2gb|4gb}; shift ;;
+      --proxy) GBL_PROXY=${2:?--proxy 需要代理地址}; shift ;;
       --dry-run) DRY_RUN=1 ;;
       --user) GBL_SERVICE_USER=${2:?--user 需要用户名}; shift ;;
       --log) GBL_LOG=${2:?--log 需要文件路径}; shift ;;

@@ -9,7 +9,7 @@ teardown() { teardown_env; }
   run "$GBL" tune
   [ "$status" -eq 0 ]
   [[ $output == *"tuned (1gb)"* ]]
-  grep -q 'NODE_OPTIONS="--max-old-space-size=256 --dns-result-order=ipv4first"' "$HOME/.config/grok-bot-headless/environment"
+  grep -q 'NODE_OPTIONS="--max-old-space-size=256 --max-semi-space-size=4 --dns-result-order=ipv4first"' "$HOME/.config/grok-bot-headless/environment"
   grep -q '^MemoryHigh=320M$' "$HOME/.config/systemd/user/grok-bot-headless.service.d/99-grokbot-lite-tune.conf"
   grep -q '^MemoryMax=512M$' "$HOME/.config/systemd/user/grok-bot-headless.service.d/99-grokbot-lite-tune.conf"
 
@@ -17,7 +17,7 @@ teardown() { teardown_env; }
   run "$GBL" tune
   [ "$status" -eq 0 ]
   [[ $output == *"tuned (2gb)"* ]]
-  grep -q 'NODE_OPTIONS="--max-old-space-size=384 --dns-result-order=ipv4first"' "$HOME/.config/grok-bot-headless/environment"
+  grep -q 'NODE_OPTIONS="--max-old-space-size=384 --max-semi-space-size=4 --dns-result-order=ipv4first"' "$HOME/.config/grok-bot-headless/environment"
   grep -q '^MemoryMax=768M$' "$HOME/.config/systemd/user/grok-bot-headless.service.d/99-grokbot-lite-tune.conf"
 
   export GBL_MEM_TOTAL_MB=8192
@@ -34,19 +34,23 @@ teardown() { teardown_env; }
   [ "$status" -eq 0 ]
   grep -q '^GROK_BOT_BINARY="/opt/Grok Bot/grok-bot"$' "$HOME/.config/grok-bot-headless/environment"
   grep -q '^SAND_CLIENT_APP_VERSION="1.1.0"$' "$HOME/.config/grok-bot-headless/environment"
-  grep -q '^NODE_OPTIONS="--max-old-space-size=384 --dns-result-order=ipv4first"$' "$HOME/.config/grok-bot-headless/environment"
+  grep -q '^NODE_OPTIONS="--max-old-space-size=384 --max-semi-space-size=4 --dns-result-order=ipv4first"$' "$HOME/.config/grok-bot-headless/environment"
   [ "$(stat -c '%a' "$HOME/.config/grok-bot-headless/environment")" = "600" ]
   [ -f "$HOME/.config/grok-bot-headless/environment.pre-grokbot-lite" ]
   grep -q "systemctl --user daemon-reload" "$MOCK_LOG"
   grep -q "systemctl --user restart grok-bot-headless.service" "$MOCK_LOG"
 }
 
-@test "tune: custom limits, --no-ipv4, and validation errors" {
-  run "$GBL" tune --heap-mb 300 --mem-high 400 --mem-max 600 --no-ipv4
+@test "tune: custom limits, --semi-space-mb, --no-ipv4, and validation errors" {
+  run "$GBL" tune --profile 2gb --heap-mb 300 --semi-space-mb 0 --mem-high 400 --mem-max 600 --no-ipv4
   [ "$status" -eq 0 ]
   grep -q '^NODE_OPTIONS="--max-old-space-size=300"$' "$HOME/.config/grok-bot-headless/environment"
   grep -q '^MemoryHigh=400M$' "$HOME/.config/systemd/user/grok-bot-headless.service.d/99-grokbot-lite-tune.conf"
   grep -q '^MemoryMax=600M$' "$HOME/.config/systemd/user/grok-bot-headless.service.d/99-grokbot-lite-tune.conf"
+
+  run "$GBL" tune --profile 4gb --semi-space-mb 8
+  [ "$status" -eq 0 ]
+  grep -q '^NODE_OPTIONS="--max-old-space-size=768 --max-semi-space-size=8 --dns-result-order=ipv4first"$' "$HOME/.config/grok-bot-headless/environment"
 
   run "$GBL" tune --mem-high 800 --mem-max 500
   [ "$status" -ne 0 ]
@@ -124,7 +128,7 @@ E
   run "$GBL" --yes install
   [ "$status" -eq 0 ]
   [ -f "$HOME/.config/systemd/user/grok-bot-headless.service.d/99-grokbot-lite-tune.conf" ]
-  grep -q '^NODE_OPTIONS="--max-old-space-size=384 --dns-result-order=ipv4first"$' "$HOME/.config/grok-bot-headless/environment"
+  grep -q '^NODE_OPTIONS="--max-old-space-size=384 --max-semi-space-size=4 --dns-result-order=ipv4first"$' "$HOME/.config/grok-bot-headless/environment"
 
   run "$GBL" --yes uninstall --purge
   [ "$status" -eq 0 ]

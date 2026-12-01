@@ -1,14 +1,18 @@
 # grokbot-lite
 
-[![CI](https://img.shields.io/badge/CI-shellcheck%20%2B%20bats-blue)](docs/ci.md)
+[![CI](https://img.shields.io/badge/CI-shellcheck%20%2B%2078%20bats-blue)](docs/ci.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Linux%20x86__64%20%7C%20systemd-blue)
-![RAM](https://img.shields.io/badge/RAM-~118%20MB%20tuned%20%7C%20~190%20MB%20stock-brightgreen)
+![RAM](https://img.shields.io/badge/RAM-~104%20MB%20cgroup%20%7C%20139%20MB%20PSS-brightgreen)
+![Disk](https://img.shields.io/badge/Disk-6.1--7.4%20MB%20Zero--Electron-success)
 
-**让 Grok Bot 能在没有图形界面的 Linux 服务器上跑起来——同时做到真正抗长跑的轻量化。**
+**让 Grok Bot 能在没有图形界面的 Linux 服务器上跑起来——同时把内存压到 ~104 MB、磁盘压到 ~7 MB。**
 
-官方客户端是桌面应用；无显示器的云服务器上完整客户端要么起不来，要么硬开无界面还要 Xvfb、吃掉约 740 MB。
-**grokbot-lite** 给出一套可工作的无桌面运行方式（专用用户 + systemd + 只改 1 字节的 RunAsNode + **v0.3.0 低内存与 V8 堆护栏 `tune`**），远程执行后台稳态可压至约 **118 MB**（默认未调优 ~190 MB，防 24h+ 长跑膨胀至 428 MB / 峰值 1.4 GB），不需要桌面、不需要 Xvfb、不用 root 跑。几十块钱一年的 1–2 GB VPS 就能当 24 小时远程开发机。
+官方客户端是 Electron 桌面应用；无显示器的云服务器上完整客户端要么起不来，要么硬开无界面还要 Xvfb、吃掉约 740 MB 内存与 350–550 MB 磁盘。
+**grokbot-lite v0.4.0** 提供两条互补路线与全套运维护栏：
+- **零 Electron 纯 Node 抽取（`extract`）**：内置零依赖 ASAR 解析器，从官方目录 / `.deb` / `.AppImage` 抽出仅 **6.1–7.4 MB** 的纯 Node 守护运行时（**-98.6% 磁盘**，免改二进制、免 root、免疫 `apt upgrade` 重置）；
+- **1 字节 RunAsNode 补丁 + 抗长跑调优（`tune`）**：V8 老生代 + 新生代（`--max-semi-space-size=4`）双上限 + IPv4 优先 + systemd `MemoryHigh/Max`，将常驻内存压至 **`103.6 MiB` cgroup / `139 MiB` 真实 PSS**（防止 28h 长跑膨胀至 429 MiB / 峰值 1.4 GiB）；
+- **运维三件套**：一键出口代理（`proxy`，凭据自动脱敏 + 连通性探针）、日志查看（`logs`）、异常自愈体检（`doctor --auto-heal`）。几十块钱一年的 1–2 GB VPS 就能稳稳当 24 小时远程开发机。
 
 > ⚠️ **非官方项目**：与 xAI / Grok Bot 官方无关。它会修改官方二进制里的一个 Electron fuse（RunAsNode），**风险自负**；改之前会自动备份，可一键还原。
 
@@ -39,6 +43,7 @@ curl -fsSL https://raw.githubusercontent.com/h1neolzr7f/grokbot-lite/main/instal
 | 场景 | 命令 |
 | --- | --- |
 | 全自动（默认选项） | `curl -fsSL …/install.sh \| sudo bash -s -- --yes` |
+| 安装时直接配出口代理 | `curl -fsSL …/install.sh \| sudo bash -s -- --yes --proxy http://127.0.0.1:7897` |
 | 登录错了账号 / 换账号 | `curl -fsSL …/install.sh \| sudo bash -s -- --switch-account` |
 | 卸载并恢复官方原版 | `curl -fsSL …/install.sh \| sudo bash -s -- --uninstall` |
 | 出问题看日志 | `sudo tail -n 50 /var/log/grokbot-lite-install.log` |
@@ -99,15 +104,18 @@ VPS 是按同样流程手工搭建的，一键脚本的每一步都有自动化�
 
 | 命令 | 作用 |
 | --- | --- |
-| `grokbot-lite doctor` | 体检：开关、备份、服务、后台与总内存、护栏状态、登录、策略、sudo、linger、定时器（0 正常 / 1 警告 / 2 失败） |
-| `grokbot-lite tune --restart` | **v0.3.0 新增**：一键写入 V8 堆上限 + IPv4 优先 + systemd `MemoryHigh/Max` 与日志限流（支持 `--profile auto\|1gb\|2gb\|4gb` / `--reset`） |
-| `grokbot-lite status --json` | 机器可读状态（含 `tuning` 与 `totalRssKiB`） |
+| `grokbot-lite extract --activate --restart` | **v0.4.0 新增**：零 Electron 纯 Node 抽取（仅 **6.1–7.4 MB** 磁盘，支持目录 / `app.asar` / `.deb` / `.AppImage`，免改 fuse、免 root） |
+| `grokbot-lite tune --restart` | 写入 V8 老生代+新生代上限 + IPv4 优先 + systemd `MemoryHigh/Max` 与日志限流（`--profile auto\|1gb\|2gb\|4gb` / `--semi-space-mb` / `--reset`） |
+| `grokbot-lite proxy <URL\|off> [--test] [--restart]` | **v0.4.0 新增**：一键配置/关闭/探测 HTTP(S)/SOCKS5 代理（输出与 JSON 自动脱敏 `user:pass@`） |
+| `grokbot-lite logs [-n N] [-f] [--since SPEC]` | **v0.4.0 新增**：查看监督进程日志（root 下自动切服务用户） |
+| `grokbot-lite doctor [--auto-heal]` | 体检：开关、备份、服务、RSS/PSS 内存、护栏、登录、策略、sudo、linger、定时器；`--auto-heal` 在守护进程挂掉或心跳超时时自愈重启 |
+| `grokbot-lite status --json` | 机器可读状态（含 `rssKiB` / 真实去重 `pssKiB` / `proxy` / `tuning`） |
 | `grokbot-lite fix --restart` | `apt upgrade` 把开关重置后，一条命令修复（先为新版本备份） |
 | `grokbot-lite switch-account` | 退出并重新登录（登录错账号时） |
 | `grokbot-lite restore` | 恢复官方原版二进制 |
 | `grokbot-lite read-fuse` | 查看 Electron fuse 状态 |
 
-在 root 下运行时，`doctor`/`status`/`switch-account` 会自动切换到服务用户执行（读取 `/etc/grokbot-lite.conf`）。
+在 root 下运行时，`doctor`/`status`/`logs`/`proxy`/`extract`/`tune`/`switch-account` 会自动切换到服务用户执行（读取 `/etc/grokbot-lite.conf`）。
 
 **在桌面电脑或小主机上、用你自己的账号运行**（不建专用用户）：`./bin/grokbot-lite install --supervisor-src <grokbot-headless 目录>`，详见 [适用场景](docs/use-cases.md)。
 
@@ -124,16 +132,17 @@ VPS 是按同样流程手工搭建的，一键脚本的每一步都有自动化�
 | grok-bot | 结论 |
 | --- | --- |
 | 0.30.0 | 原版即可用（上游验证） |
-| 0.71.2 amd64（Electron 42.1.0） | fix 后可用：阿里云轻量 Ubuntu 24.04.2、小主机 Ubuntu 24.04.5 均实测 |
-| **1.1.0 amd64（Electron 43.8.9）** | **实测兼容**：同款 9-fuse 结构（`RunAsNode=disabled`）；配合 `v0.3.0 tune` 稳态仅 **`118.4 MiB`**（峰值 `118.9 MiB`），同时兼容无 root Node wrapper 启动模式 |
+| 0.71.2 amd64（Electron 42.1.0） | fix 与 `extract` 均实测可用：阿里云轻量 Ubuntu 24.04.2、小主机 Ubuntu 24.04.5；纯 Node 抽取仅 **6.1 MB** |
+| **1.1.0 amd64（Electron 43.8.9）** | **实测兼容**：同款 9-fuse 结构（`RunAsNode=disabled`）；配合 `v0.4.0 tune` 仅 **`103.6 MiB` cgroup / `139 MiB` PSS**，`extract` 纯 Node 运行时仅 **7.4 MB** |
 | arm64 / 其他版本 | 未测试，欢迎用 `sh compat/detect.sh --yaml` 提交 |
 
 ## 开发
 
 ```bash
-make lint test        # shellcheck + 65 个 bats 测试（全 mock，不需要真实二进制、root 或网络）
+make lint test        # shellcheck + 78 个 bats 测试（含 16 MiB 完整二进制压测，全 mock）
+make bench            # 16 MiB / 64 MiB fuse 补丁与原子替换微基准
 make crosscheck       # 与 @electron/fuses 官方库交叉验证 fuse 解析
-make chart            # 重新生成内存图
+make chart            # 重新生成内存与磁盘对比图
 ```
 
 见 [CONTRIBUTING.md](CONTRIBUTING.md)。CI 工作流见 [docs/ci.md](docs/ci.md)（当前以 example 形式提供）。

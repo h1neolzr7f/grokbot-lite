@@ -2,6 +2,34 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 [SemVer](https://semver.org/)。
 
+## [0.4.0] - 2026-12-01
+
+### Added
+- **零 Electron 纯 Node 运行时抽取器 `grokbot-lite extract`（磁盘直降 98%+）**：
+  - 内置零外部依赖的 Node ASAR 二进制解析器，支持从官方安装目录、`app.asar`、`.deb` 或 `.AppImage` 中提取 `package.json`、`dist/local-exec-daemon/*` 与 `app.asar.unpacked/dist/deps/*`；
+  - 自动生成 `node_modules/` 软链与仅放行 daemon 脚本的 `grok-bot-wrapper`；支持 `--activate --restart` 一键写入 `0600` `environment` 并触发 `check --local` 自检；
+  - 彻底摆脱 Electron 二进制、无需修改 `RunAsNode` fuse、无需 root/sudo、免疫 `apt upgrade` 重置；`uninstall --purge` 会一并清理。
+- **一键出口代理管理 `grokbot-lite proxy <URL|off|status> [--test] [--restart]`**：
+  - 面向受限网络/国内 VPS 场景，原子写入/清空 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`；
+  - 输出与 `status --json` 自动对 `user:pass@` 脱敏为 `***@`；`--test` 支持 `curl` 实测后端连通性与延迟；`install.sh` 同步新增 `--proxy URL`。
+- **一键日志查看 `grokbot-lite logs [-n N] [-f] [--since SPEC]`**：
+  - 封装 `journalctl --user -u grok-bot-headless.service`，root 下自动切服务用户执行。
+- **自愈体检 `grokbot-lite doctor --auto-heal`**：
+  - 当 systemd 服务处于 `active` 但守护进程已死或心跳超时（默认 `> 300s`，可由 `GBL_STALE_HEARTBEAT_SEC` 调整）时自动重启服务，记录 `doctor.log` 并触发 `logger` / `GBL_NOTIFY_CMD`。
+- **真实物理内存 PSS 遥测**：
+  - 从 `/proc/<pid>/smaps_rollup` 读取去重后的 `Pss:`，`status` 与 `status --json` 同时展示 `rssKiB` / `pssKiB` / `tuning.totalPssKiB`。
+- **`grokbot-lite tune` 升级 `--semi-space-mb N`**：
+  - `1gb` / `2gb` 档位默认追加 `--max-semi-space-size=4` 收紧 V8 新生代内存（`4gb` 档位默认关闭，支持 `--semi-space-mb 0` 手动关闭）。
+- 新增 `tests/extract.bats` 与 `tests/ops.bats`（合并 16 MiB 二进制完整性压测后，自动化测试总数扩至 **78 个 BATS 测试**，且 `make lint` 覆盖所有 `tests/*.bats`）。
+
+### Verified
+- Ubuntu 24.04.5 amd64 实测 `grokbot-lite extract`：
+  - Grok Bot `0.71.2`：`347 MB` 应用（含备份 `547 MB`）→ **`6.1 MB`**（**-98.9%**），`grok-bot-headless check --local` 通过；
+  - Grok Bot `1.1.0`：`379 MB` 解包目录 → **`7.4 MB`**（**-98.0%**），`grok-bot-headless check --local` 通过。
+- Ubuntu 24.04.5 amd64 实测 `v0.4.0 tune --profile 2gb --restart`（新增 `--max-semi-space-size=4`）：
+  - 合计内存由 `v0.3.0` 的 `RSS 215 MiB / PSS 158 MiB / cgroup 126.1 MiB` 进一步降至 **`RSS 194 MiB / PSS 139 MiB / cgroup 103.6 MiB`**（对比未调优 28h 长跑 `428.7 MiB` 直降 **75.8%**，对比 `1.4 GiB` 峰值降 **92.8%**）。
+- 全量验证 `make lint test`（78/78 BATS + `shellcheck` 0 警告）与 `make crosscheck`（12/12 与官方 `@electron/fuses@2` 完全一致）。
+
 ## [0.3.0] - 2026-12-01
 
 ### Added

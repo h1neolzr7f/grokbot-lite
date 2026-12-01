@@ -10,7 +10,7 @@
 # SPDX-License-Identifier: MIT
 set -euo pipefail
 
-readonly GBL_TOOL_VERSION="0.3.0"
+readonly GBL_TOOL_VERSION="0.4.0"
 readonly SENTINEL="dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX"   # Electron fuse wire sentinel
 readonly FUSE_NAMES=(RunAsNode EnableCookieEncryption EnableNodeOptionsEnvironmentVariable
   EnableNodeCliInspectArguments EnableEmbeddedAsarIntegrityValidation OnlyLoadAppFromAsar
@@ -48,6 +48,7 @@ fi
 : "${GBL_SUPERVISOR_BIN:=$HOME/.local/bin/grok-bot-headless}"
 : "${GBL_SUPERVISOR_UNIT:=grok-bot-headless.service}"
 : "${GBL_BACKUP_DIR:=$HOME/.local/share/grok-bot-backup}"
+: "${GBL_RUNTIME_DIR:=$HOME/.local/share/grokbot-lite/runtime}"
 : "${GBL_STATE_DIR:=${XDG_STATE_HOME:-$HOME/.local/state}/grokbot-lite}"
 : "${GBL_CONFIG_DIR:=${XDG_CONFIG_HOME:-$HOME/.config}/grokbot-lite}"
 : "${GBL_SYSTEMD_USER_DIR:=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user}"
@@ -212,6 +213,16 @@ rss_kib() { # pid -> VmRSS in KiB
   local pid=$1
   [[ -r /proc/$pid/status ]] || return 1
   sed -n 's/^VmRSS:[[:space:]]*\([0-9]*\).*/\1/p' "/proc/$pid/status"
+}
+
+pss_kib() { # pid -> proportional set size (KiB) from smaps_rollup (deduplicates shared pages)
+  local pid=$1
+  [[ -r /proc/$pid/smaps_rollup ]] || return 1
+  awk '/^Pss:/ {print $2; exit}' "/proc/$pid/smaps_rollup" 2>/dev/null
+}
+
+redact_url() { # strip user:pass@ from proxy URLs before printing or logging
+  printf '%s' "$1" | sed -E 's#(://)[^/@]+@#\1***@#'
 }
 
 pid_alive() { [[ $1 =~ ^[0-9]+$ ]] && kill -0 "$1" 2>/dev/null; }
@@ -490,19 +501,30 @@ collect() {
   S_SUP_PID=$(systemctl_user show -p MainPID --value "$GBL_SUPERVISOR_UNIT" 2>/dev/null) || S_SUP_PID=""
   [[ $S_SUP_PID =~ ^[1-9][0-9]*$ ]] || S_SUP_PID=""
   S_SUP_RSS=""; [[ -n $S_SUP_PID ]] && { S_SUP_RSS=$(rss_kib "$S_SUP_PID") || S_SUP_RSS=""; }
+  S_SUP_PSS=""; [[ -n $S_SUP_PID ]] && { S_SUP_PSS=$(pss_kib "$S_SUP_PID") || S_SUP_PSS=""; }
 
   S_DAEMON_PID=$(json_field_num "$GBL_SUPERVISOR_DATA/local-exec-daemon.json" pid 2>/dev/null) || S_DAEMON_PID=""
   if ! pid_alive "${S_DAEMON_PID:-x}"; then
     S_DAEMON_PID=""
     if [[ $S_SUP_ACTIVE == active || -f $GBL_SUPERVISOR_DATA/local-exec-daemon.json ]] && have pgrep; then
-      S_DAEMON_PID=$(pgrep -u "$(id -u)" -n -f '(local-exec-daemon|grok-bot-app/[^/]+/daemon)/main\.cjs' 2>/dev/null) || S_DAEMON_PID=""
+      S_DAEMON_PID=$(pgrep -u "$(id -u)" -n -f '(local-exec-daemon|grok-bot-app/[^/]+/daemon|grokbot-lite/runtime/[^/]+/daemon)/main\.cjs' 2>/dev/null) || S_DAEMON_PID=""
     fi
   fi
   S_DAEMON_RSS=""; [[ -n $S_DAEMON_PID ]] && { S_DAEMON_RSS=$(rss_kib "$S_DAEMON_PID") || S_DAEMON_RSS=""; }
+  S_DAEMON_PSS=""; [[ -n $S_DAEMON_PID ]] && { S_DAEMON_PSS=$(pss_kib "$S_DAEMON_PID") || S_DAEMON_PSS=""; }
   S_TOTAL_RSS=""
   if [[ $S_SUP_RSS =~ ^[0-9]+$ || $S_DAEMON_RSS =~ ^[0-9]+$ ]]; then
     S_TOTAL_RSS=$((${S_SUP_RSS:-0} + ${S_DAEMON_RSS:-0}))
   fi
+  S_TOTAL_PSS=""
+  if [[ $S_SUP_PSS =~ ^[0-9]+$ || $S_DAEMON_PSS =~ ^[0-9]+$ ]]; then
+    S_TOTAL_PSS=$((${S_SUP_PSS:-0} + ${S_DAEMON_PSS:-0}))
+  fi
+
+  # Proxy state (redacted - credentials are never printed)
+  S_PROXY_RAW=$(env_file_get HTTPS_PROXY "$GBL_SUPERVISOR_CONFIG/environment" 2>/dev/null) ||
+    S_PROXY_RAW=$(env_file_get ALL_PROXY "$GBL_SUPERVISOR_CONFIG/environment" 2>/dev/null) || S_PROXY_RAW=""
+  S_PROXY=""; [[ -n $S_PROXY_RAW ]] && S_PROXY=$(redact_url "$S_PROXY_RAW")
 
   # Low-memory / stability tuning state
   S_TUNE_DROPIN=$(tune_dropin_path)
@@ -553,20 +575,22 @@ status_json() {
   printf '"backup":{"dir":%s,"forInstalledVersion":%s,"path":%s,"sha256":%s,"relationToInstalled":%s,"versions":[%s]},' \
     "$(json_str "$GBL_BACKUP_DIR")" "$(json_bool "$([[ -n $S_BACKUP ]] && echo 1)")" "$(json_str "$S_BACKUP")" \
     "$(json_str "$S_BACKUP_SHA")" "$(json_str "$S_BACKUP_REL")" "$versions"
-  printf '"supervisor":{"installed":%s,"unit":%s,"enabled":%s,"active":%s,"pid":%s,"rssKiB":%s},' \
+  printf '"supervisor":{"installed":%s,"unit":%s,"enabled":%s,"active":%s,"pid":%s,"rssKiB":%s,"pssKiB":%s},' \
     "$(json_bool "$S_SUP_INSTALLED")" "$(json_str "$GBL_SUPERVISOR_UNIT")" "$(json_str "$S_SUP_ENABLED")" \
-    "$(json_str "$S_SUP_ACTIVE")" "$(json_num_or_null "$S_SUP_PID")" "$(json_num_or_null "$S_SUP_RSS")"
-  printf '"daemon":{"running":%s,"pid":%s,"rssKiB":%s},' \
-    "$(json_bool "$([[ -n $S_DAEMON_PID ]] && echo 1)")" "$(json_num_or_null "$S_DAEMON_PID")" "$(json_num_or_null "$S_DAEMON_RSS")"
+    "$(json_str "$S_SUP_ACTIVE")" "$(json_num_or_null "$S_SUP_PID")" "$(json_num_or_null "$S_SUP_RSS")" "$(json_num_or_null "$S_SUP_PSS")"
+  printf '"daemon":{"running":%s,"pid":%s,"rssKiB":%s,"pssKiB":%s},' \
+    "$(json_bool "$([[ -n $S_DAEMON_PID ]] && echo 1)")" "$(json_num_or_null "$S_DAEMON_PID")" \
+    "$(json_num_or_null "$S_DAEMON_RSS")" "$(json_num_or_null "$S_DAEMON_PSS")"
   printf '"login":{"credentialsPresent":%s,"machineIdentityPresent":%s,"heartbeatAgeSec":%s},' \
     "$(json_bool "$S_CREDS")" "$(json_bool "$S_MACHINE")" "$(json_num_or_null "$S_HEARTBEAT_AGE")"
   printf '"policy":{"value":%s,"source":%s},' "$(json_str "$S_POLICY")" "$(json_str "$S_POLICY_SOURCE")"
   printf '"passwordlessSudo":%s,"linger":%s,' "$(json_str "$S_SUDO_NOPASSWD")" "$(json_str "$S_LINGER")"
   printf '"timer":{"installed":%s,"active":%s},"aptHook":{"installed":%s},' \
     "$(json_bool "$S_TIMER_INSTALLED")" "$(json_str "$S_TIMER_ACTIVE")" "$(json_bool "$S_APT_HOOK")"
-  printf '"tuning":{"applied":%s,"dropIn":%s,"nodeOptions":%s,"memoryHigh":%s,"memoryMax":%s,"totalRssKiB":%s}' \
+  printf '"proxy":{"configured":%s,"url":%s},' "$(json_bool "$([[ -n $S_PROXY ]] && echo 1)")" "$(json_str "$S_PROXY")"
+  printf '"tuning":{"applied":%s,"dropIn":%s,"nodeOptions":%s,"memoryHigh":%s,"memoryMax":%s,"totalRssKiB":%s,"totalPssKiB":%s}' \
     "$(json_bool "$S_TUNE_APPLIED")" "$(json_str "$S_TUNE_DROPIN")" "$(json_str "$S_NODE_OPTIONS")" \
-    "$(json_str "$S_TUNE_HIGH")" "$(json_str "$S_TUNE_MAX")" "$(json_num_or_null "$S_TOTAL_RSS")"
+    "$(json_str "$S_TUNE_HIGH")" "$(json_str "$S_TUNE_MAX")" "$(json_num_or_null "$S_TOTAL_RSS")" "$(json_num_or_null "$S_TOTAL_PSS")"
   if [[ -n $CHECKS_JSON ]]; then printf ',"summary":{"warnings":%d,"failures":%d},"checks":[%s]' "$N_WARN" "$N_FAIL" "$CHECKS_JSON"; fi
   printf '}\n'
 }
@@ -577,10 +601,10 @@ mib() { [[ $1 =~ ^[0-9]+$ ]] && printf '%d MiB' $(((${1} + 512) / 1024)) || prin
 # Commands
 # --------------------------------------------------------------------------
 cmd_doctor() {
-  local notify=0
+  local notify=0 auto_heal=0
   while [[ $# -gt 0 ]]; do
     case $1 in
-      --json) JSON=1 ;; --quiet | -q) QUIET=1 ;; --notify) notify=1 ;;
+      --json) JSON=1 ;; --quiet | -q) QUIET=1 ;; --notify) notify=1 ;; --auto-heal) auto_heal=1 ;;
       *) die "doctor: unknown option $1" ;;
     esac
     shift
@@ -680,6 +704,28 @@ cmd_doctor() {
     check_result warn memory "combined RSS $(mib "$S_TOTAL_RSS") is high (run: grokbot-lite tune --restart)"
   fi
 
+  if [[ $auto_heal -eq 1 && $S_SUP_ACTIVE == active && $S_CREDS -eq 1 ]]; then
+    local stale_lim=${GBL_STALE_HEARTBEAT_SEC:-300} heal_reason=""
+    if [[ -z $S_DAEMON_PID ]]; then
+      heal_reason="daemon dead while supervisor active"
+    elif [[ $S_HEARTBEAT_AGE =~ ^[0-9]+$ && $S_HEARTBEAT_AGE -gt $stale_lim ]]; then
+      heal_reason="stale supervisor heartbeat (${S_HEARTBEAT_AGE}s > ${stale_lim}s)"
+    fi
+    if [[ -n $heal_reason ]]; then
+      info "auto-heal triggered: $heal_reason -> restarting $GBL_SUPERVISOR_UNIT"
+      restart_supervisor || true
+      if [[ $DRY_RUN -eq 0 ]]; then
+        mkdir -p -- "$GBL_STATE_DIR"
+        local hhost hmsg
+        hhost=$(hostname 2>/dev/null || echo localhost)
+        hmsg="grokbot-lite: auto-healed $GBL_SUPERVISOR_UNIT on $hhost ($heal_reason)"
+        printf '%s auto_heal=%s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$heal_reason" >>"$GBL_STATE_DIR/doctor.log"
+        if have logger; then logger -t grokbot-lite -p user.warning -- "$hmsg" 2>/dev/null || true; fi
+        if [[ -n $GBL_NOTIFY_CMD ]]; then printf '%s\n' "$hmsg" | sh -c "$GBL_NOTIFY_CMD" || true; fi
+      fi
+    fi
+  fi
+
   [[ $notify -eq 1 ]] && doctor_notify
   if [[ $JSON -eq 1 ]]; then status_json
   elif [[ $QUIET -eq 0 ]]; then say "-- $N_FAIL failure(s), $N_WARN warning(s)"; fi
@@ -719,9 +765,10 @@ cmd_status() {
   say "  binary     $GBL_BINARY ($GBL_PACKAGE $S_VERSION)"
   say "  RunAsNode  $S_FUSE"
   say "  backup     ${S_BACKUP:-none for $S_VERSION}"
-  say "  supervisor $S_SUP_ACTIVE / $S_SUP_ENABLED, RSS $(mib "$S_SUP_RSS")"
-  say "  daemon     ${S_DAEMON_PID:-not running}${S_DAEMON_PID:+, RSS $(mib "$S_DAEMON_RSS")}"
-  [[ -n $S_TOTAL_RSS ]] && say "  total RSS  $(mib "$S_TOTAL_RSS")"
+  say "  supervisor $S_SUP_ACTIVE / $S_SUP_ENABLED, RSS $(mib "$S_SUP_RSS")${S_SUP_PSS:+ (PSS $(mib "$S_SUP_PSS"))}"
+  say "  daemon     ${S_DAEMON_PID:-not running}${S_DAEMON_PID:+, RSS $(mib "$S_DAEMON_RSS")${S_DAEMON_PSS:+ (PSS $(mib "$S_DAEMON_PSS"))}}"
+  [[ -n $S_TOTAL_RSS ]] && say "  total mem  RSS $(mib "$S_TOTAL_RSS")${S_TOTAL_PSS:+ / PSS $(mib "$S_TOTAL_PSS")}"
+  [[ -n $S_PROXY ]] && say "  proxy      $S_PROXY"
   if [[ $S_TUNE_APPLIED -eq 1 ]]; then
     local opt_note=""
     [[ -n $S_NODE_OPTIONS ]] && opt_note=", NODE_OPTIONS=$S_NODE_OPTIONS"
@@ -839,12 +886,13 @@ env_file_unset() { # FILE KEY
 }
 
 cmd_tune() {
-  local profile="auto" heap_mb="" mem_high="" mem_max="" ipv4=1 reset=0 restart=0
+  local profile="auto" heap_mb="" semi_mb="" mem_high="" mem_max="" ipv4=1 reset=0 restart=0
   while [[ $# -gt 0 ]]; do
     case $1 in
       --profile) profile=${2:?--profile needs auto|1gb|2gb|4gb}; shift ;;
       --profile=*) profile=${1#--profile=} ;;
       --heap-mb) heap_mb=${2:?--heap-mb needs MiB}; shift ;;
+      --semi-space-mb) semi_mb=${2:?--semi-space-mb needs MiB (0 to disable)}; shift ;;
       --mem-high) mem_high=${2:?--mem-high needs MiB}; shift ;;
       --mem-max) mem_max=${2:?--mem-max needs MiB}; shift ;;
       --no-ipv4) ipv4=0 ;;
@@ -884,23 +932,26 @@ cmd_tune() {
     else profile=4gb; fi
   fi
 
-  local def_heap def_high def_max
+  local def_heap def_semi def_high def_max
   case $profile in
-    1gb) def_heap=256 def_high=320 def_max=512 ;;
-    2gb) def_heap=384 def_high=450 def_max=768 ;;
-    4gb) def_heap=768 def_high=900 def_max=1536 ;;
+    1gb) def_heap=256 def_semi=4 def_high=320 def_max=512 ;;
+    2gb) def_heap=384 def_semi=4 def_high=450 def_max=768 ;;
+    4gb) def_heap=768 def_semi=0 def_high=900 def_max=1536 ;;
     *) die "tune: unknown profile '$profile' (expected: auto, 1gb, 2gb, 4gb)" ;;
   esac
 
   heap_mb=${heap_mb:-$def_heap}
+  semi_mb=${semi_mb:-$def_semi}
   mem_high=${mem_high:-$def_high}
   mem_max=${mem_max:-$def_max}
 
   [[ $heap_mb =~ ^[0-9]+$ && $heap_mb -ge 128 ]] || die "tune: --heap-mb must be an integer >= 128"
+  [[ $semi_mb =~ ^[0-9]+$ ]] || die "tune: --semi-space-mb must be a non-negative integer"
   [[ $mem_high =~ ^[0-9]+$ && $mem_high -ge 128 ]] || die "tune: --mem-high must be an integer >= 128"
   [[ $mem_max =~ ^[0-9]+$ && $mem_max -ge $mem_high ]] || die "tune: --mem-max must be >= --mem-high ($mem_high)"
 
   local node_opts="--max-old-space-size=${heap_mb}"
+  ((semi_mb > 0)) && node_opts+=" --max-semi-space-size=${semi_mb}"
   [[ $ipv4 -eq 1 ]] && node_opts+=" --dns-result-order=ipv4first"
 
   if [[ $DRY_RUN -eq 1 ]]; then
@@ -918,6 +969,291 @@ cmd_tune() {
     info "restart the supervisor to apply: systemctl --user restart $GBL_SUPERVISOR_UNIT (or pass --restart)"
   fi
   say "${C_GRN}tuned ($profile)${C_OFF}: NODE_OPTIONS='$node_opts', MemoryHigh=${mem_high}M, MemoryMax=${mem_max}M"
+}
+
+find_node_bin() {
+  local cand
+  for cand in "${GBL_NODE_BIN:-}" "$HOME/.local/lib/grok-bot-headless/node" /opt/node22/bin/node /opt/node24/bin/node "$(command -v node 2>/dev/null || true)"; do
+    [[ -n $cand && -x $cand ]] && { printf '%s\n' "$cand"; return 0; }
+  done
+  return 1
+}
+
+cmd_extract() { # Zero-Electron pure-Node extractor (~6-8 MB total; zero RunAsNode fuse patching)
+  local src="" dest="" node_bin="" activate=0 restart=0
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --from) src=${2:?--from needs a path (dir, app.asar, .deb, or .AppImage)}; shift ;;
+      --dest) dest=${2:?--dest needs an output directory}; shift ;;
+      --node) node_bin=${2:?--node needs a node binary path}; shift ;;
+      --activate) activate=1 ;;
+      --restart) activate=1; restart=1 ;;
+      *) die "extract: unknown option $1" ;;
+    esac
+    shift
+  done
+  require_not_root
+  resolve_binary
+
+  [[ -n $node_bin ]] || node_bin=$(find_node_bin) || die "extract: Node.js (>= 20) not found; pass --node PATH"
+  [[ -x $node_bin ]] || die "extract: node binary not executable: $node_bin"
+  if [[ -z $src ]]; then
+    if [[ -f $GBL_BINARY ]]; then src=$(dirname -- "$GBL_BINARY")
+    else src="/opt/Grok Bot"; fi
+  fi
+  [[ -e $src ]] || die "extract: source not found: $src"
+  src=$(readlink -f -- "$src")
+
+  local stage="" res_dir=""
+  stage=$(mktemp -d "${TMPDIR:-/tmp}/grokbot-lite-extract.XXXXXX")
+  # shellcheck disable=SC2064
+  trap "rm -rf -- '$stage'" EXIT
+
+  if [[ -f $src && $src == *.deb ]]; then
+    have dpkg-deb || die "extract: dpkg-deb is required to unpack .deb files"
+    info "unpacking .deb -> $stage"
+    dpkg-deb -x "$src" "$stage/deb"
+    res_dir=$(find "$stage/deb" -type f -name 'app.asar' -printf '%h\n' | head -n1)
+  elif [[ -f $src && $src == *.AppImage ]]; then
+    info "extracting .AppImage resources -> $stage"
+    chmod +x "$src" 2>/dev/null || true
+    (cd "$stage" && "$src" --appimage-extract >/dev/null 2>&1) || die "extract: AppImage extraction failed"
+    res_dir=$(find "$stage/squashfs-root" -type f -name 'app.asar' -printf '%h\n' | head -n1)
+  elif [[ -f $src && $(basename -- "$src") == app.asar ]]; then
+    res_dir=$(dirname -- "$src")
+  elif [[ -d $src/resources && -f $src/resources/app.asar ]]; then
+    res_dir="$src/resources"
+  elif [[ -d $src && -f $src/app.asar ]]; then
+    res_dir="$src"
+  else
+    die "extract: cannot locate resources/app.asar in '$src'"
+  fi
+  [[ -n $res_dir && -f $res_dir/app.asar ]] || die "extract: app.asar not found inside '$src'"
+
+  # Extract package.json version & dist/local-exec-daemon/* via zero-dep Node ASAR reader
+  local ver
+  ver=$("$node_bin" - "$res_dir/app.asar" "$stage/out" <<'NODE'
+const fs = require('node:fs');
+const path = require('node:path');
+const [asarPath, outDir] = process.argv.slice(2);
+const fd = fs.openSync(asarPath, 'r');
+const hdrBuf = Buffer.alloc(16);
+fs.readSync(fd, hdrBuf, 0, 16, 0);
+const hdrSize = hdrBuf.readUInt32LE(4);
+const jsonLen = hdrBuf.readUInt32LE(12);
+const jsonBuf = Buffer.alloc(jsonLen);
+fs.readSync(fd, jsonBuf, 0, jsonLen, 16);
+const meta = JSON.parse(jsonBuf.toString('utf8'));
+const baseOff = 8 + hdrSize;
+
+function extractFile(entry, targetPath) {
+  if (entry.unpacked) return;
+  const size = Number(entry.size || 0);
+  const off = baseOff + Number(entry.offset || 0);
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  const buf = Buffer.alloc(size);
+  if (size > 0) fs.readSync(fd, buf, 0, size, off);
+  fs.writeFileSync(targetPath, buf);
+}
+
+function walkAndExtract(node, destRoot) {
+  if (!node || !node.files) return 0;
+  let n = 0;
+  for (const [name, entry] of Object.entries(node.files)) {
+    const dest = path.join(destRoot, name);
+    if (entry.files) {
+      n += walkAndExtract(entry, dest);
+    } else {
+      extractFile(entry, dest);
+      n += 1;
+    }
+  }
+  return n;
+}
+
+const pkgEntry = meta?.files?.['package.json'];
+if (!pkgEntry) { console.error('package.json missing in app.asar'); process.exit(2); }
+const pkgTmp = path.join(outDir, 'package.full.json');
+extractFile(pkgEntry, pkgTmp);
+const pkg = JSON.parse(fs.readFileSync(pkgTmp, 'utf8'));
+const ver = String(pkg.version || 'unknown');
+fs.writeFileSync(path.join(outDir, 'package.json'), JSON.stringify({ version: ver }) + '\n');
+fs.rmSync(pkgTmp, { force: true });
+
+const led = meta?.files?.dist?.files?.['local-exec-daemon'];
+if (!led) { console.error('dist/local-exec-daemon missing in app.asar'); process.exit(3); }
+const count = walkAndExtract(led, path.join(outDir, 'daemon'));
+if (count === 0) { console.error('no files extracted from dist/local-exec-daemon'); process.exit(4); }
+const packedDeps = meta?.files?.dist?.files?.deps;
+if (packedDeps) walkAndExtract(packedDeps, path.join(outDir, 'deps'));
+fs.closeSync(fd);
+process.stdout.write(ver);
+NODE
+  ) || die "extract: failed to parse $res_dir/app.asar"
+
+  [[ -n $dest ]] || dest="$GBL_RUNTIME_DIR/$ver"
+  if [[ $DRY_RUN -eq 1 ]]; then
+    say "[dry-run] extract grok-bot $ver pure-Node runtime -> $dest (node=$node_bin)"
+    [[ $activate -eq 1 ]] && say "[dry-run] update $GBL_SUPERVISOR_CONFIG/environment to point at $dest"
+    rm -rf -- "$stage"; trap - EXIT
+    return 0
+  fi
+
+  mkdir -p -- "$dest"
+  rm -rf -- "$dest/daemon" "$dest/deps" "$dest/node_modules"
+  cp -a -- "$stage/out/daemon" "$dest/daemon"
+  cp -a -- "$stage/out/package.json" "$dest/package.json"
+  mkdir -p -- "$dest/node_modules"
+  if [[ -d $stage/out/deps ]]; then
+    mkdir -p -- "$dest/deps"
+    cp -a -- "$stage/out/deps/." "$dest/deps/"
+  fi
+  if [[ -d $res_dir/app.asar.unpacked/dist/deps ]]; then
+    mkdir -p -- "$dest/deps"
+    cp -a -- "$res_dir/app.asar.unpacked/dist/deps/." "$dest/deps/"
+  fi
+  if [[ -d $dest/deps ]]; then
+    local dep base
+    for dep in "$dest/deps"/*; do
+      [[ -e $dep ]] || continue
+      base=$(basename -- "$dep")
+      [[ $base == runtime-deps-manifest.json ]] && continue
+      ln -sfn -- "../deps/$base" "$dest/node_modules/$base"
+    done
+  fi
+
+  cat >"$dest/grok-bot-wrapper" <<EOF
+#!/usr/bin/env sh
+# Pure-Node zero-Electron wrapper generated by grokbot-lite $GBL_TOOL_VERSION
+set -eu
+NODE="$node_bin"
+case "\${1:-}" in
+  -e|*.cjs|*.js|*.mjs) exec "\$NODE" "\$@" ;;
+  *)
+    echo "grokbot-lite: pure-Node extracted runtime ($ver) only supports local-exec daemon scripts (no GUI)." >&2
+    exit 1 ;;
+esac
+EOF
+  chmod 0755 -- "$dest/grok-bot-wrapper"
+  printf 'version=%s\nsource=%s\nnode=%s\nextracted_at=%s\n' "$ver" "$src" "$node_bin" "$(date '+%Y-%m-%dT%H:%M:%S%z')" >"$dest/.extracted-by-grokbot-lite"
+
+  local sz
+  sz=$(du -sh -- "$dest" 2>/dev/null | awk '{print $1}') || sz="?"
+  rm -rf -- "$stage"; trap - EXIT
+  say "${C_GRN}extracted pure-Node runtime${C_OFF}: grok-bot $ver -> $dest ($sz, zero Electron binary)"
+
+  if [[ $activate -eq 1 ]]; then
+    local envf="$GBL_SUPERVISOR_CONFIG/environment"
+    env_file_set "$envf" GROK_BOT_BINARY "$dest/grok-bot-wrapper"
+    env_file_set "$envf" GROK_BOT_DAEMON_SCRIPT "$dest/daemon/main.cjs"
+    env_file_set "$envf" GROK_BOT_PACKAGE_JSON "$dest/package.json"
+    env_file_set "$envf" SAND_CLIENT_APP_VERSION "$ver"
+    say "${C_GRN}activated${C_OFF}: $envf now points to $dest"
+    if [[ -x $GBL_SUPERVISOR_BIN ]]; then
+      if env GROK_BOT_BINARY="$dest/grok-bot-wrapper" GROK_BOT_DAEMON_SCRIPT="$dest/daemon/main.cjs" \
+        GROK_BOT_PACKAGE_JSON="$dest/package.json" SAND_CLIENT_APP_VERSION="$ver" \
+        "$GBL_SUPERVISOR_BIN" check --local >/dev/null 2>&1; then
+        say "${C_GRN}check --local passed${C_OFF}"
+      else
+        err "warning: $GBL_SUPERVISOR_BIN check --local returned non-zero (inspect with: $GBL_SUPERVISOR_BIN check --local)"
+      fi
+    fi
+    [[ $restart -eq 1 ]] && restart_supervisor
+  else
+    info "to activate this runtime: grokbot-lite extract --from '$src' --dest '$dest' --activate --restart"
+  fi
+}
+
+cmd_proxy() { # set/clear/test HTTP(S)/SOCKS5 proxy for grok-bot-headless
+  local action="" do_test=0 restart=0 no_proxy="localhost,127.0.0.1,::1"
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --test) do_test=1 ;;
+      --restart) restart=1 ;;
+      --no-proxy) no_proxy=${2:?--no-proxy needs a comma-separated list}; shift ;;
+      -h | --help) say "usage: grokbot-lite proxy [URL|off|status] [--test] [--restart] [--no-proxy LIST]"; return 0 ;;
+      -*) die "proxy: unknown option $1" ;;
+      *) [[ -z $action ]] || die "proxy: unexpected extra argument $1"; action=$1 ;;
+    esac
+    shift
+  done
+  [[ -n $action ]] || action="status"
+  local envf="$GBL_SUPERVISOR_CONFIG/environment"
+
+  if [[ $action == status ]]; then
+    local cur
+    cur=$(env_file_get HTTPS_PROXY "$envf" 2>/dev/null) || cur=$(env_file_get ALL_PROXY "$envf" 2>/dev/null) || cur=""
+    if [[ -n $cur ]]; then
+      say "proxy: $(redact_url "$cur")"
+    else
+      say "proxy: direct (not configured)"
+    fi
+  elif [[ $action == off || $action == none || $action == clear ]]; then
+    require_not_root
+    if [[ $DRY_RUN -eq 1 ]]; then
+      say "[dry-run] unset HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, NO_PROXY in $envf"
+    else
+      local k
+      for k in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy; do
+        env_file_unset "$envf" "$k"
+      done
+    fi
+    say "${C_GRN}proxy cleared${C_OFF} (direct mode)"
+    [[ $restart -eq 1 ]] && restart_supervisor
+  else
+    require_not_root
+    case $action in
+      http://* | https://* | socks5://* | socks5h://*) ;;
+      *) die "proxy: URL must start with http://, https://, socks5://, or socks5h://" ;;
+    esac
+    if [[ $DRY_RUN -eq 1 ]]; then
+      say "[dry-run] set HTTP_PROXY/HTTPS_PROXY/ALL_PROXY=$(redact_url "$action") in $envf"
+    else
+      env_file_set "$envf" HTTP_PROXY "$action"
+      env_file_set "$envf" HTTPS_PROXY "$action"
+      env_file_set "$envf" ALL_PROXY "$action"
+      env_file_set "$envf" NO_PROXY "$no_proxy"
+    fi
+    say "${C_GRN}proxy configured${C_OFF}: $(redact_url "$action") (NO_PROXY=$no_proxy)"
+    [[ $restart -eq 1 ]] && restart_supervisor
+  fi
+
+  if [[ $do_test -eq 1 ]]; then
+    have curl || die "proxy --test requires curl"
+    local target="${GBL_PROBE_URL:-https://api2.cursor.sh}" test_proxy="" out code ms
+    if [[ $action != status && $action != off && $action != none && $action != clear ]]; then
+      test_proxy=$action
+    else
+      test_proxy=$(env_file_get HTTPS_PROXY "$envf" 2>/dev/null) || test_proxy=$(env_file_get ALL_PROXY "$envf" 2>/dev/null) || test_proxy=""
+    fi
+    local curl_args=(-sS -o /dev/null --max-time 10 -w '%{http_code} %{time_total}')
+    [[ -n $test_proxy ]] && curl_args+=(--proxy "$test_proxy")
+    if out=$(curl "${curl_args[@]}" "$target" 2>&1); then
+      code=${out%% *}; ms=${out#* }
+      say "${C_GRN}probe ok${C_OFF}: $target -> HTTP $code (${ms}s${test_proxy:+, via $(redact_url "$test_proxy")})"
+    else
+      die "probe failed for $target: $out"
+    fi
+  fi
+}
+
+cmd_logs() { # inspect supervisor journal logs (works as root via exec_as_user too)
+  local lines=50 follow=0 since=""
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      -n | --lines) lines=${2:?--lines needs a number}; shift ;;
+      -f | --follow) follow=1 ;;
+      --since) since=${2:?--since needs a time spec}; shift ;;
+      *) die "logs: unknown option $1" ;;
+    esac
+    shift
+  done
+  [[ $lines =~ ^[0-9]+$ && $lines -ge 1 ]] || die "logs: --lines must be a positive integer"
+  have journalctl || die "logs: journalctl not found"
+  local args=(--user -u "$GBL_SUPERVISOR_UNIT" -n "$lines" --no-pager)
+  [[ -n $since ]] && args+=(--since "$since")
+  [[ $follow -eq 1 ]] && args+=(-f)
+  run journalctl "${args[@]}"
 }
 
 cmd_install_timer() {
@@ -1065,7 +1401,7 @@ cmd_uninstall() {
     if find_pristine_backup "$(package_version)" >/dev/null; then cmd_restore
     else err "no matching backup; to undo the fuse change run: sudo apt reinstall $GBL_PACKAGE"; fi
   fi
-  [[ $purge -eq 1 ]] && run rm -rf -- "$GBL_STATE_DIR" "$GBL_CONFIG_DIR"
+  [[ $purge -eq 1 ]] && run rm -rf -- "$GBL_STATE_DIR" "$GBL_CONFIG_DIR" "$GBL_RUNTIME_DIR"
   [[ $purge_backups -eq 1 ]] && run rm -rf -- "$GBL_BACKUP_DIR"
   run rm -f -- "$GBL_BIN_DIR/grokbot-lite"
   say "grokbot-lite removed. The supervisor (grok-bot-headless) was not touched; see its ./uninstall.sh."
@@ -1077,19 +1413,27 @@ grokbot-lite $GBL_TOOL_VERSION - run the official Grok Bot local-exec daemon hea
 
 usage: grokbot-lite [--yes] [--dry-run] [--binary PATH] [--user NAME] <command> [options]
 
-  On servers set up by install.sh, run as root: doctor/status/switch-account are
-  executed as the service user (GBL_SERVICE_USER in /etc/grokbot-lite.conf).
+  On servers set up by install.sh, run as root: doctor/status/logs/proxy/extract/
+  tune/switch-account are executed as the service user (GBL_SERVICE_USER in
+  /etc/grokbot-lite.conf).
 
 commands:
   install [--supervisor-src DIR] [--apt-hook] [--restart] [--no-linger|--no-timer|--no-policy|--no-tune]
                        check deps, back up, flip RunAsNode, enable supervisor + linger,
                        set policy ask, tune memory guard, install doctor timer
-  tune [--profile auto|1gb|2gb|4gb] [--heap-mb N] [--mem-high N] [--mem-max N] [--no-ipv4] [--reset] [--restart]
-                       cap Node V8 heap + IPv4-first DNS + systemd MemoryHigh/Max & log rate-limit
-  doctor [--json] [--quiet] [--notify]
-                       health check (exit 0 ok, 1 warnings, 2 failure); read-only
-                       unless --notify (writes $GBL_STATE_DIR)
-  status [--json]      short status / machine-readable snapshot (read-only)
+  extract [--from PATH] [--dest DIR] [--node PATH] [--activate] [--restart]
+                       extract zero-Electron pure-Node daemon (~6-8 MB, no fuse patch)
+                       from an installed dir, app.asar, .deb, or .AppImage
+  tune [--profile auto|1gb|2gb|4gb] [--heap-mb N] [--semi-space-mb N] [--mem-high N] [--mem-max N] [--no-ipv4] [--reset] [--restart]
+                       cap Node V8 heap + semi-space + IPv4-first DNS + systemd MemoryHigh/Max
+  proxy [URL|off|status] [--test] [--restart] [--no-proxy LIST]
+                       configure/clear/probe HTTP(S)/SOCKS5 proxy (redacts credentials)
+  logs [-n N] [-f] [--since SPEC]
+                       inspect supervisor journalctl logs (works as root too)
+  doctor [--json] [--quiet] [--notify] [--auto-heal]
+                       health check (exit 0 ok, 1 warnings, 2 failure); --auto-heal
+                       restarts supervisor if active yet daemon dead/stale
+  status [--json]      short status / machine-readable snapshot with RSS & PSS (read-only)
   fix [--restart]      re-flip RunAsNode after a package upgrade (backs up first)
   restore [--force]    put the original binary back from the verified backup
   uninstall [--keep-fuse] [--purge] [--purge-backups]
@@ -1100,7 +1444,7 @@ commands:
   apt-check            used by the apt hook; prints a warning only
   version | help
 
-environment: GBL_BINARY GBL_BACKUP_DIR GBL_SUPERVISOR_BIN GBL_SUPERVISOR_UNIT GBL_NOTIFY_CMD ...
+environment: GBL_BINARY GBL_BACKUP_DIR GBL_RUNTIME_DIR GBL_SUPERVISOR_BIN GBL_SUPERVISOR_UNIT GBL_NOTIFY_CMD ...
 EOF
 }
 
@@ -1128,7 +1472,7 @@ main() {
   # As root on a server, per-user commands run as the service user (see install.sh).
   if [[ $EUID -eq 0 && -n $GBL_SERVICE_USER && ${GBL_NO_REEXEC:-0} != 1 ]]; then
     case $cmd in
-      doctor | status | switch-account | install-timer | tune)
+      doctor | status | switch-account | install-timer | tune | extract | proxy | logs)
         local self flags=()
         self=$(readlink -f -- "${BASH_SOURCE[0]}")
         [[ $YES -eq 1 ]] && flags+=(--yes)
@@ -1141,7 +1485,10 @@ main() {
   fi
   case $cmd in
     install) cmd_install "$@" ;;
+    extract) cmd_extract "$@" ;;
     tune) cmd_tune "$@" ;;
+    proxy) cmd_proxy "$@" ;;
+    logs) cmd_logs "$@" ;;
     doctor) cmd_doctor "$@" ;;
     status) cmd_status "$@" ;;
     fix) cmd_fix "$@" ;;

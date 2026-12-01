@@ -39,7 +39,7 @@ versions:
       ~350 MB with --no-install-recommends, no extra dependencies on Ubuntu 24.04.2.
     measurements:
       vps_2gib: {daemon_rss_mb: 122, supervisor_rss_mb: 70, machine_used_before_mb: 480, machine_used_after_mb: 544}
-      mini_pc:  {daemon_rss_mb: 120, supervisor_rss_mb: 78}
+      mini_pc:  {daemon_rss_mb: 120, supervisor_rss_mb: 78, extracted_runtime_mb: 6.1}
 
   - version: "1.1.0"
     arch: [amd64]
@@ -49,15 +49,17 @@ versions:
     status: works-with-fix
     fix_required: true
     verified_by:
-      - "Ubuntu 24.04.5 LTS amd64 mini PC (8 GB), user-account mode with grokbot-lite tune (2gb profile), 2026-12-01"
+      - "Ubuntu 24.04.5 LTS amd64 mini PC (8 GB), user-account mode with grokbot-lite v0.4.0 tune (2gb profile + semi-space=4) and pure-Node extract, 2026-12-01"
     notes: >
       Same 9-fuse wire layout as 0.71.2 (48 49 48 48 49 49 48 49 49, RunAsNode=disabled).
-      Also tested running the extracted daemon/main.cjs via a Node wrapper script without root
-      chrome-sandbox. Without memory tuning, 28h continuous uptime grew to 428.7 MiB RSS
-      (1.4 GiB peak) due to lazy V8 GC. Applying `grokbot-lite tune --profile 2gb --restart`
-      (NODE_OPTIONS="--max-old-space-size=384 --dns-result-order=ipv4first" + MemoryHigh=450M /
-      MemoryMax=768M) brought steady-state combined cgroup memory down to 118.4 MiB (118.9 MiB
-      peak) with 0 ECONNRESET errors over 16+ min steady watch-stream checks.
+      Also verified with zero-Electron `grokbot-lite extract` pure-Node runtime (7.4 MB on disk vs
+      379 MB unpacked AppImage, -98.0%, passing `grok-bot-headless check --local`).
+      Without memory tuning, 28h continuous uptime grew to 428.7 MiB cgroup memory (1.4 GiB peak)
+      due to lazy V8 GC. Applying `grokbot-lite tune --profile 2gb --restart` in v0.4.0
+      (NODE_OPTIONS="--max-old-space-size=384 --max-semi-space-size=4 --dns-result-order=ipv4first"
+      + MemoryHigh=450M / MemoryMax=768M) brought combined memory down to 103.6 MiB cgroup
+      (139 MiB deduplicated PSS / 194 MiB RSS) with 0 ECONNRESET errors.
     measurements:
-      mini_pc_untuned_28h: {cgroup_mem_mb: 429, cgroup_peak_mb: 1434}
-      mini_pc_tuned_2gb:   {cgroup_mem_mb: 118, cgroup_peak_mb: 119}
+      mini_pc_untuned_28h:   {cgroup_mem_mb: 429, cgroup_peak_mb: 1434}
+      mini_pc_tuned_v03_2gb: {cgroup_mem_mb: 118, cgroup_peak_mb: 119, rss_mb: 215, pss_mb: 158}
+      mini_pc_tuned_v04_2gb: {cgroup_mem_mb: 104, rss_mb: 194, pss_mb: 139, extracted_runtime_mb: 7.4}

@@ -30,29 +30,41 @@
 | 合计 | **~200 MB** |
 | 完整客户端无界面启动 | **~740 MB**（所有 Electron 进程合计，且为未登录状态） |
 
-### C. 28 小时长跑峰值与 `v0.3.0 tune` 低内存护栏实测（2026-12-01）
+### C. 28 小时长跑峰值、`v0.3.0 / v0.4.0 tune` 内存与零 Electron `extract` 磁盘实测（2026-12-01）
 
-在 `v0.2.0` 的基础上，我们在小主机（8 核 / 7.6 GiB，Ubuntu 24.04.5，Grok Bot **1.1.0**）上做了连续 **28 小时长跑** 追踪，发现了一个单次冷启动抽样看不出的关键现象：
+在 `v0.2.0` 的基础上，我们在小主机（8 核 / 7.6 GiB，Ubuntu 24.04.5，Grok Bot **1.1.0**）上做了连续 **28 小时长跑** 与 **v0.4.0 深度优化** 实测，发现了单次冷启动抽样看不出的关键现象：
 
 - **未加 V8 堆上限时**：Node.js 默认堆顶高达数 GB、GC 偏懒，连续运行 28 小时后 cgroup 常驻内存涨至 **`428.7 MiB`**，**峰值冲到 `1.4 GiB`**（在 1–2 GB VPS 上足以触发 OOM！），同时走代理时每小时约 5 次 `ECONNRESET`。
-- **开启 `grokbot-lite tune --profile 2gb --restart` 后**（`NODE_OPTIONS="--max-old-space-size=384 --dns-result-order=ipv4first"` + `MemoryHigh=450M` / `MemoryMax=768M` / `OOMScoreAdjust=200` / `Nice=5` / 日志限流）：
-  - 启动落回 **`101.7 MiB`**，稳定运行 16+ 分钟后常驻仅 **`118.4 MiB`（峰值 `118.9 MiB`）**——比未调优长跑直降 **72%**，比 `v0.2.0` 初始 ~200 MB 再压低约 **40%**；
-  - 所有工具权限与功能 **100% 不阉割**，叠加 `--dns-result-order=ipv4first` 后 16+ 分钟心跳续期 `ECONNRESET` 归零（~1.0s 一次连上）。
+- **v0.3.0 `grokbot-lite tune --profile 2gb --restart`**（`--max-old-space-size=384 --dns-result-order=ipv4first` + `MemoryHigh=450M` / `MemoryMax=768M`）：
+  - 稳态 cgroup 常驻降至 **`118.4 MiB`**（峰值 `118.9 MiB`），RSS `215 MiB` / 真实独占物理内存 PSS `158 MiB`。
+- **v0.4.0 `grokbot-lite tune --profile 2gb --restart`（新增 `--max-semi-space-size=4` 收紧 V8 新生代）**：
+  - 同机热重启复测：supervisor `RSS 77 MiB (PSS 49 MiB)` + daemon `RSS 117 MiB (PSS 90 MiB)`，合计 **`RSS 194 MiB` / 真实 `PSS 139 MiB` / cgroup `103.6 MiB`**（`108,675,072 B`）——比未调优 28h 长跑直降 **75.8%**，比 `1.4 GiB` 峰值降 **92.8%**；
+  - 所有工具权限与功能 **100% 不阉割**，`grok-bot-headless` 1.29s 一次建连，心跳续期 `ECONNRESET` 归零。
+- **v0.4.0 零 Electron 纯 Node 抽取器 `grokbot-lite extract`（实测磁盘瘦身 -98%+）**：
+  - **Grok Bot `0.71.2`**：`/opt/Grok Bot`（`347 MB`）+ 原版备份（`200 MB`）= **`547 MB`** → 抽取后仅 **`6.1 MB`**（**-98.9%**）；
+  - **Grok Bot `1.1.0`**：解包后 Electron 目录 **`379 MB`** → 抽取后仅 **`7.4 MB`**（**-98.0%**）；
+  - 两个抽取产物均通过 `grok-bot-headless check --local`（`compatible: true, daemonEntryPoint: verified`），完全不含 Electron 二进制、无需翻转 `RunAsNode` fuse、不再被 `apt upgrade` 破坏。
 
-| 状态（同机实测 · Grok Bot 1.1.0） | 常驻内存（cgroup） | 实测峰值 | 备注 |
+| 状态（同机实测 · Grok Bot 1.1.0） | cgroup 常驻 | RSS / 真实 PSS | 实测峰值 / 备注 |
 | --- | --- | --- | --- |
-| 未调优连续运行 28h | **428.7 MiB** | **1.4 GiB** | Node 默认懒 GC，1–2 GB VPS 存在 OOM 风险 |
-| **`grokbot-lite tune --profile 2gb`** | **118.4 MiB** | **118.9 MiB** | V8 384M 堆顶 + IPv4 优先 + systemd 护栏，**直省 310 MiB** |
+| 未调优连续运行 28h | **428.7 MiB** | — | 峰值 **1.4 GiB**（1–2 GB VPS 易 OOM） |
+| `v0.3.0 tune --profile 2gb` | **118.4 MiB** | 215 MiB / 158 MiB | 峰值 `118.9 MiB`，V8 384M 堆顶 + IPv4 优先 |
+| **`v0.4.0 tune --profile 2gb`（含 `--max-semi-space-size=4`）** | **103.6 MiB** | **194 MiB / 139 MiB** | **直省 325 MiB**，1.29s 建连，全功能无损 |
+
+| 磁盘占用对比（同机 `du -sh` 实测） | 原版（含 Electron） | `grokbot-lite extract` 纯 Node | 降幅 |
+| --- | --- | --- | --- |
+| Grok Bot `0.71.2`（含 200 MB 原版备份） | **547 MB**（应用 347 MB） | **6.1 MB** | **-98.9%**（相对应用 -98.2%） |
+| Grok Bot `1.1.0`（解包 AppImage） | **379 MB** | **7.4 MB** | **-98.0%** |
 
 ### 方法
 
-- RSS 来自 `ps -o rss` / `/proc/<pid>/status` 的 `VmRSS`；`grokbot-lite status --json` 中的 `daemon.rssKiB`、`supervisor.rssKiB`。
-- 整机数据来自 `free -m` 的 `used` 与 `available`。
-- 全部是 **2026-10-18 的单次抽样**，不是长期统计；没有测峰值。
+- RSS 来自 `/proc/<pid>/status` 的 `VmRSS`；**PSS 来自 `/proc/<pid>/smaps_rollup` 的 `Pss:`**（`grokbot-lite status --json` 中的 `pssKiB` / `totalPssKiB`，自动扣除共享页重复计数）；cgroup 内存来自 `systemctl --user show grok-bot-headless.service -p MemoryCurrent`。
+- 整机数据来自 `free -m` 的 `used` 与 `available`；磁盘占用来自 `du -sh`。
+- VPS 数据为 2026-10-18 实测；28h 长跑、v0.3.0/v0.4.0 `tune` 与 `extract` 磁盘数据均为 2026-12-01 同机实测。
 
 ### 局限
 
-- RSS 会重复计算共享页；更精确可以用 `smem -k` 看 PSS。
+- 早期 `v0.2.0` VPS 基准只采了 RSS（含共享页）；`v0.4.0` 起 `status` 与 `status --json` 已原生同时报告 RSS 与去重后的 PSS。
 - 后台执行命令时会派生 shell/子进程，那部分内存取决于你让它做什么，不在上表内。
 - 完整客户端（740 MB）只在小主机上测过。
 

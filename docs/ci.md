@@ -13,4 +13,4 @@ cp .github/ci.yml.example .github/workflows/ci.yml
 git add .github/workflows/ci.yml && git commit -m "ci: enable GitHub Actions" && git push
 ```
 
-Until then: `make lint test` locally (58 bats + shellcheck).
+Until then: `make lint test` locally (78 bats + shellcheck) and `make crosscheck` (`@electron/fuses` official cross-check).
