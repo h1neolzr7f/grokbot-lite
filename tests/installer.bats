@@ -148,7 +148,7 @@ M
 }
 
 @test "installer never asks the supervisor for policy always" {
-  ! grep -n "policy always" "$REPO_ROOT/install.sh"
+  if grep -n "policy always" "$REPO_ROOT/install.sh"; then return 1; fi
   grep -q "policy ask" "$REPO_ROOT/install.sh"
 }
 

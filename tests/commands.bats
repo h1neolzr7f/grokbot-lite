@@ -67,7 +67,7 @@ teardown() { teardown_env; }
   [ "$status" -eq 0 ]
   grep -q 'DPkg::Post-Invoke' "$GBL_APT_HOOK"
   grep -q 'apt-check || true' "$GBL_APT_HOOK"
-  ! grep -Eq 'npx|fuses write| fix' "$GBL_APT_HOOK"
+  if grep -Eq 'npx|fuses write| fix' "$GBL_APT_HOOK"; then return 1; fi
   [ -x "$GBL_APT_HELPER_DIR/grokbot-lite" ]
 }
 

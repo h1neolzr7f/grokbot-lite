@@ -27,7 +27,7 @@ teardown() { teardown_env; }
   printf '{"localToolPermission": "always"}\n' >"$HOME/.local/share/grok-bot-headless/settings.json"
   run "$GBL" --yes install
   [ "$status" -eq 0 ]
-  ! grep -q "policy always" "$MOCK_LOG"
+  if grep -q "policy always" "$MOCK_LOG"; then return 1; fi
   grep -q '"localToolPermission": "ask"' "$HOME/.local/share/grok-bot-headless/settings.json"
 }
 
